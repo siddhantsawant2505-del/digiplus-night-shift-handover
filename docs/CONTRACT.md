@@ -7,6 +7,9 @@
 - maintenance.csv columns: ticket,site_id,activity,start_ist,end_ist. Times are IST (UTC+5:30)
   and MUST be converted to UTC. Naive comparison with ts is a bug.
 - prb_util can be empty -> None. Never treat as 0.
+- prb_util units differ by vendor: CHARLIE sends a 0-1 ratio, ALPHA and BRAVO send a percentage.
+  iter_readings normalises CHARLIE values to a percentage (x100) when it parses a row, so every
+  Reading holds a percentage. An empty value stays None.
 - All datetimes inside the code are timezone-aware UTC.
 
 ## Interfaces (src/noc/)
@@ -20,7 +23,8 @@ models.py:
     ("PLANNED"|"UNPLANNED"), n_cells:int, evidence:list[dict], ticket:str|None
 config.py: dataclass Config loaded from config.yaml: interval_minutes=5, min_consecutive_down=2,
   workers=4, handover_ref="NOC-5346", bytes_per_gb=1_000_000_000, sleeping-cell thresholds.
-ingest.py:   iter_readings(path, vendor_by_cell: Mapping[str, str] | None = None) -> Iterator[Reading]   (streaming, csv module, no pandas; CHARLIE prb_util * 100)
+ingest.py:   iter_readings(path, vendor_by_cell) -> Iterator[Reading]   (streaming, csv module, no pandas;
+             vendor_by_cell: cell_id -> vendor string or Cell, used to scale CHARLIE prb_util to percent)
              load_cells(path) -> dict[str, Cell];  load_windows(path) -> dict[str, list[Window]]
 dedupe.py:   resolve_duplicates(readings: Iterable[Reading]) -> dict[tuple[str, datetime], Reading]
              (keep max ingest_seq per (cell_id, ts))
