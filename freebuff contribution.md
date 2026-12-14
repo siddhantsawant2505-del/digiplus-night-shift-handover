@@ -141,13 +141,61 @@ python scripts/inspect_data.py --data-dir data/raw --dictionary data/raw/DATA_DI
 python scripts/inspect_pipeline.py --data-dir data/raw
 ```
 
-### 2.11 Documentation
+### 2.11 Pipeline entry point — `scripts/freebuff_pipeline.py`
+
+One command runs all six steps and writes the output files:
+
+```
+python scripts/freebuff_pipeline.py --data-dir data/raw --output-dir data/output
+```
+
+It reads the KPI rows once, removes duplicates, orders the rows, computes
+traffic, finds the down runs, merges them per site, and marks each incident
+planned or unplanned.
+
+It writes the 8 files from the contract in `data/output`:
+
+| File | Content |
+| --- | --- |
+| `clean_summary.json` | rows read, clean rows, duplicates removed, late rows, dedupe time |
+| `traffic_per_cell.json` | bytes per cell |
+| `prb_summary.json` | sum, count and mean of `prb_util` |
+| `status_matrix.json` | one 576-character string per cell: `U`, `D`, `M`, `P` |
+| `incidents.json` | every incident with cells, times, class, evidence and ticket |
+| `sleeping_cells.json` | cells that are quiet on load and on traffic |
+| `evaluation.json` | A1 to A5 checks, A6 and A7 are `PENDING` |
+| `benchmark.json` | workers, rows, seconds, rows per second, environment |
+
+Every file carries the top-level field `handover_ref: "NOC-5346"`. A JSON
+list cannot hold a top-level field, so the three list outputs are wrapped:
+`{"handover_ref": ..., "incidents": [...]}`, and the same for
+`sleeping_cells` and `benchmark`.
+
+A sleeping cell must be quiet in all three ways: low `prb_util` mean, low
+bytes per hour, and few dropped calls. The thresholds in `config.yaml` are
+placeholders. With the current placeholders no cell qualifies, so
+`sleeping_cells.json` is empty.
+
+### 2.12 Documentation
 
 `docs/CONTRACT.md` now records the new `iter_readings(path, vendor_by_cell)`
 signature and the prb unit rule. `data/raw/DATA_DICTIONARY.md` has the
 corrected `prb_util` line, and a note that keeps the original wrong text.
 
-## 3. What the real data shows
+## 3. How the data changes at each step
+
+| Step | What the code holds at this point | Real numbers |
+| --- | --- | --- |
+| Raw rows | 278,313 lines, 9 columns, time text like `2026-12-07T00:00:00Z` | 18 MB file |
+| After ingest | 278,313 `Reading` objects, times as UTC datetimes, `prb_util` as percent, empties as `None` | 1,386 empty `prb_util` |
+| After dedupe | 272,759 readings, one per cell and time | 5,554 duplicates removed |
+| After ordering | 480 lists, one per cell, each sorted by time | 105 to 595 readings per cell |
+| After traffic | 480 byte totals, one per cell | 74,753 GB in total |
+| After down runs | 44 runs of at least 2 down intervals | 44 cell runs |
+| After merging | 24 incidents, each for one site | 7 planned, 17 unplanned |
+| After classification | The same 24 incidents, each with a class and maybe a ticket | 7 with a ticket |
+
+## 4. What the real data shows
 
 Run on the raw files (2 days, 576 intervals, 480 cells):
 
@@ -173,7 +221,7 @@ The data dictionary was wrong on one line only: the `prb_util` units for
 ALPHA, BRAVO and CHARLIE. It is corrected now, and the old text is kept in a
 note.
 
-## 4. Limits
+## 5. Limits
 
 - The raw CSV files are not in this worktree. The scripts were run against the
   main project folder, and the tests use small CSV files made inside each test.
@@ -182,7 +230,7 @@ note.
 - `prb_util` values are a percentage after reading. Any later step that adds
   them together gets a percentage average, not a ratio.
 
-## 5. Commits on this branch
+## 6. Commits on this branch
 
 - `0ea4300` data classes and settings loader
 - `dc00be6` streaming reader, cells and maintenance windows
