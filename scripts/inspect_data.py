@@ -28,6 +28,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from noc.ingest import normalise_prb_util  # noqa: E402
+
 EXPECTED_INTERVALS = 576
 DOWN_AVAIL_SEC = 300
 CELL_ID_PATTERN = re.compile(r"^.+-\d+$")
@@ -228,13 +232,20 @@ def scan_kpi(path: Path, vendors: dict[str, str] | None = None) -> dict:
 
             prb = as_number(row["prb_util"])
             vendor = vendors.get(cell_id, "(not in cells.csv)")
-            entry = vendor_prb.setdefault(vendor, {"n": 0, "min": None, "max": None, "at_most_1": 0})
+            entry = vendor_prb.setdefault(
+                vendor,
+                {"n": 0, "min": None, "max": None, "at_most_1": 0, "norm_min": None, "norm_max": None},
+            )
             if prb is not None:
                 entry["n"] += 1
                 entry["min"] = prb if entry["min"] is None else min(entry["min"], prb)
                 entry["max"] = prb if entry["max"] is None else max(entry["max"], prb)
                 if prb <= 1.0:
                     entry["at_most_1"] += 1
+                # Same rule as ingest.iter_readings: CHARLIE sends a 0-1 ratio.
+                norm = normalise_prb_util(prb, vendor)
+                entry["norm_min"] = norm if entry["norm_min"] is None else min(entry["norm_min"], norm)
+                entry["norm_max"] = norm if entry["norm_max"] is None else max(entry["norm_max"], norm)
 
             dl = as_int(row["dl_bytes_total"])
             key = (cell_id, ts)
@@ -341,15 +352,23 @@ def report(stats: dict) -> None:
     print(f"steps where ingest_seq repeats: {kpi['seq_repeats']}")
 
     print_header("PRB_UTIL RANGE PER VENDOR")
-    print(f"{'vendor':<20}{'cells':<8}{'readings':<10}{'min':<10}{'max':<10}{'share<=1':<10}")
+    print(
+        f"{'vendor':<12}{'cells':<8}{'readings':<10}{'raw min':<10}{'raw max':<10}"
+        f"{'share<=1':<10}{'norm min':<10}{'norm max':<10}"
+    )
     for vendor in sorted({cell["vendor"] for cell in cells}):
         count = sum(1 for cell in cells if cell["vendor"] == vendor)
-        entry = kpi["vendor_prb"].get(vendor, {"n": 0, "min": None, "max": None, "at_most_1": 0})
-        share = (entry["at_most_1"] / entry["n"] * 100) if entry["n"] else 0.0
-        print(
-            f"{vendor:<20}{count:<8}{entry['n']:<10}{fmt(entry['min']):<10}"
-            f"{fmt(entry['max']):<10}{share:.1f}%"
+        entry = kpi["vendor_prb"].get(
+            vendor,
+            {"n": 0, "min": None, "max": None, "at_most_1": 0, "norm_min": None, "norm_max": None},
         )
+        share = (entry["at_most_1"] / entry["n"] * 100) if entry["n"] else 0.0
+        share_text = f"{share:.1f}%"
+        print(
+            f"{vendor:<12}{count:<8}{entry['n']:<10}{fmt(entry['min']):<10}"
+            f"{fmt(entry['max']):<10}{share_text:<10}{fmt(entry['norm_min']):<10}{fmt(entry['norm_max']):<10}"
+        )
+    print("norm = prb_util after the ingest rule: CHARLIE ratio x100, others unchanged")
 
     print_header("CELL ID FORMAT (site id + dash + sector number)")
     print(f"cell_ids that do not match '<site>-<digits>': {kpi['cell_id_bad_count']}")
@@ -402,7 +421,8 @@ def observation_lines(kpi: dict, cells: list[dict], windows: list[dict], columns
     short = sum(1 for n in kpi["per_cell_readings"].values() if n < EXPECTED_INTERVALS)
     decommissioned = [row for row in cells if (row.get("decommissioned_at") or "").strip()]
     vendors = ", ".join(
-        f"{vendor} max={fmt(kpi['vendor_prb'].get(vendor, {}).get('max'))}"
+        f"{vendor} raw max={fmt(kpi['vendor_prb'].get(vendor, {}).get('max'))}"
+        f" norm max={fmt(kpi['vendor_prb'].get(vendor, {}).get('norm_max'))}"
         for vendor in sorted({cell["vendor"] for cell in cells})
     )
     return {
@@ -432,7 +452,7 @@ def observation_lines(kpi: dict, cells: list[dict], windows: list[dict], columns
             f"prb_util nulls={column('prb_util').nulls}, "
             f"min/max={fmt(column('prb_util').number_min)}/{fmt(column('prb_util').number_max)}"
         ),
-        "vendor_line": f"prb_util max per vendor: {vendors}",
+        "vendor_line": f"prb_util per vendor: {vendors}",
         "avail_line": f"distinct avail_sec below {DOWN_AVAIL_SEC}={kpi['avail_below'] or 'none'}",
         "rrc_line": f"rrc_conn min/max={fmt(column('rrc_conn').number_min)}/{fmt(column('rrc_conn').number_max)}",
         "calls_line": (
