@@ -581,6 +581,9 @@ def _statements(path: Path, section: str | None = None) -> list[str]:
     statements: list[str] = []
     for line in lines:
         text = line.strip()
+        if text.startswith("#") and "correction" in text.lower():
+            # Notes about fixed text are not statements about the data.
+            break
         if not text or text.startswith("#"):
             continue
         if set(text) <= set("-| "):
