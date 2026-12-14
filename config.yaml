@@ -5,6 +5,15 @@ workers: 4
 handover_ref: NOC-5346
 bytes_per_gb: 1000000000
 
+# Rule sets. The baseline keeps the 2-interval rule. The change request needs
+# 3 consecutive 5-minute down intervals for one incident. incidents.py already
+# takes min_consecutive as a parameter, so no code change is needed.
+rules:
+  baseline:
+    min_consecutive_down: 2
+  change_request:
+    min_consecutive_down: 3
+
 # Placeholder thresholds for the sleeping-cell detector.
 # Tune these after the A6/A7 evaluation.
 sleeping_cells:
