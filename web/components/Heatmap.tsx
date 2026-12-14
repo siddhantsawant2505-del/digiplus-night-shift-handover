@@ -316,17 +316,19 @@ export function Heatmap({
               className="relative h-7 shrink-0 bg-noc-subtle"
               style={{ width: `${CANVAS_WIDTH}px` }}
             >
-              {axisTicks.map((tick) => (
-                <div
-                  key={tick.col}
-                  className="absolute top-0 bottom-0 border-l border-noc-border pl-1 text-[10px] font-mono leading-7 text-noc-muted"
-                  style={{ left: `${tick.col * COL_WIDTH}px` }}
-                >
-                  {tick.label}
-                </div>
-              ))}
+              {axisTicks
+                .filter((tick) => tick.col !== 288 && tick.col !== 312)
+                .map((tick) => (
+                  <div
+                    key={tick.col}
+                    className="absolute top-0 bottom-0 border-l border-noc-border pl-1 text-[10px] font-mono leading-7 text-noc-muted"
+                    style={{ left: `${tick.col * COL_WIDTH}px` }}
+                  >
+                    {tick.label}
+                  </div>
+                ))}
               <div
-                className="absolute top-0 bottom-0 border-l-2 border-noc-ink pl-1 text-[10px] font-mono font-semibold leading-7 text-noc-ink"
+                className="absolute top-0 bottom-0 border-l-2 border-noc-ink bg-noc-subtle/95 px-1.5 text-[10px] font-mono font-semibold leading-7 text-noc-ink whitespace-nowrap"
                 style={{ left: `${288 * COL_WIDTH}px` }}
               >
                 08 Dec 00:00Z

@@ -246,7 +246,7 @@ function IncidentsView() {
                                   {ev.n_intervals} intervals
                                 </span>
                               </div>
-                              <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto font-mono text-[11px] tabular-nums">
+                              <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto pr-2 font-mono text-[11px] tabular-nums">
                                 {ev.down_intervals.map((iv) => (
                                   <li
                                     key={iv.ts}
