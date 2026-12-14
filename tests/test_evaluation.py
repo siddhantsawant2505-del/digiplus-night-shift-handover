@@ -138,3 +138,62 @@ def test_build_evaluation_and_baseline_snapshot(tmp_path: Path) -> None:
         (out_dir / "evaluation_baseline.json").read_text(encoding="utf-8")
     )
     assert preserved_baseline == baseline
+
+
+def test_change_request_evaluation_preserves_baseline_and_computes_a6_a7(tmp_path: Path) -> None:
+    from noc.evaluation import build_evaluation, format_comparison
+
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    (out_dir / "clean_summary.json").write_text(
+        json.dumps({"clean_readings": 272759}), encoding="utf-8"
+    )
+    (out_dir / "traffic_per_cell.json").write_text(
+        json.dumps({"C1": 74_753_000_000_000}), encoding="utf-8"
+    )
+    (out_dir / "incidents.json").write_text(
+        json.dumps([{"incident_id": f"INC-{i:04d}", "classification": "UNPLANNED"} for i in range(17)]),
+        encoding="utf-8",
+    )
+    (out_dir / "prb_summary.json").write_text(
+        json.dumps({"sum": 11_421_551.14, "count": 271_391, "mean": 42.0852}), encoding="utf-8"
+    )
+    (out_dir / "sleeping_cells.json").write_text(
+        json.dumps([{"cell_id": "MH4695-1"}]), encoding="utf-8"
+    )
+
+    base_ev = build_evaluation(output_dir=out_dir, config_path=None)
+    assert base_ev["A3"] == 17
+    assert base_ev["A6"] == "PENDING"
+    assert base_ev["A7"] == "PENDING"
+
+    # Simulate post-late change-request outputs with min_consecutive_down=3
+    state_dir = out_dir / "state"
+    state_dir.mkdir()
+    (state_dir / "meta.json").write_text(
+        json.dumps({"late_applied": True, "min_consecutive_down": 3}), encoding="utf-8"
+    )
+    (out_dir / "traffic_per_cell.json").write_text(
+        json.dumps({"C1": 74_755_500_000_000}), encoding="utf-8"
+    )
+    (out_dir / "incidents.json").write_text(
+        json.dumps([{"incident_id": f"INC-{i:04d}", "classification": "UNPLANNED"} for i in range(13)]),
+        encoding="utf-8",
+    )
+
+    cr_ev = build_evaluation(output_dir=out_dir, config_path=None)
+    assert cr_ev == {
+        "A1": 272759,
+        "A2": 74753.0,
+        "A3": 17,
+        "A4": 42.09,
+        "A5": "MH4695-1",
+        "A6": 74755.5,
+        "A7": 13,
+    }
+    baseline_after = json.loads((out_dir / "evaluation_baseline.json").read_text(encoding="utf-8"))
+    assert baseline_after["A3"] == 17
+
+    table = format_comparison(cr_ev, baseline_after)
+    assert "74753.0" in table and "74755.5" in table
+    assert "17" in table and "13" in table

@@ -12,13 +12,23 @@ Generated from the real dataset (`data/raw/kpi_5min.csv`, `data/raw/cells.csv`, 
 
 | Check | Description | Verified Output | Source Artifact |
 | --- | --- | --- | --- |
-| **A1** | Clean deduplicated KPI readings | `272759` | `data/output/clean_summary.json` |
-| **A2** | Total downlink traffic (`bytes / 1e9`, 2 dp) | `74753.0` GB (`74,753,000,898,775` bytes) | `data/output/traffic_per_cell.json` |
-| **A3** | Count of `UNPLANNED` incidents | `17` (`24` total: `7 PLANNED`, `17 UNPLANNED`) | `data/output/incidents.json` |
-| **A4** | Mean normalized PRB utilisation (%, 2 dp) | `42.09` (`42.085224...` across `271,391` non-null readings) | `data/output/prb_summary.json` |
-| **A5** | Confirmed sleeping cells (comma-separated) | `MH4695-1,MH4799-1,MH5483-3,MH5558-1,MH9234-1,MH9451-3` | `data/output/sleeping_cells.json` |
-| **A6** | Post-change-request traffic GB (late rows) | `"PENDING"` | `data/output/evaluation.json` |
-| **A7** | Post-change-request unplanned incidents | `"PENDING"` | `data/output/evaluation.json` |
+| **A1** | Clean deduplicated KPI readings (baseline) | `272759` (`272828` after `kpi_late.csv`) | `data/output/clean_summary_baseline.json` |
+| **A2** | Total downlink traffic (`bytes / 1e9`, 2 dp, baseline) | `74753.0` GB (`74,753,000,898,775` bytes) | `data/output/traffic_per_cell_baseline.json` |
+| **A3** | Count of `UNPLANNED` incidents (`min_consecutive_down=2`, baseline) | `17` (`24` total: `7 PLANNED`, `17 UNPLANNED`) | `data/output/incidents_baseline.json` |
+| **A4** | Mean normalized PRB utilisation (%, 2 dp, baseline) | `42.09` (`42.085224...` across `271,391` non-null readings) | `data/output/prb_summary_baseline.json` |
+| **A5** | Confirmed sleeping cells (comma-separated, baseline) | `MH4695-1,MH4799-1,MH5483-3,MH5558-1,MH9234-1,MH9451-3` | `data/output/sleeping_cells.json` |
+| **A6** | Post-change-request total GB (`kpi_late.csv`, 2 dp) | `74755.5` GB (`74,755,500,107,908` bytes) | `data/output/evaluation.json` |
+| **A7** | Post-change-request `UNPLANNED` incidents (`min_consecutive_down=3`) | `13` (`20` total: `7 PLANNED`, `13 UNPLANNED`; adds `MH9272` `12:25–13:00Z`) | `data/output/evaluation.json` |
+
+### Baseline vs Change-Request Comparison
+
+| Metric | Baseline (`kpi_5min.csv`, `min=2`) | Change Request (`+ kpi_late.csv`, `min=3`) |
+| --- | --- | --- |
+| Clean readings | `272,759` (`A1`) | `272,828` (`+69` net unique rows, `96` late rows merged per R1) |
+| Total traffic (GB) | `74753.0` (`A2`) | `74755.5` (`A6`) |
+| Unplanned incidents | `17` (`A3`) | `13` (`A7`; `MH9272` `2026-12-08 12:25–13:00 UTC` revealed by late rows) |
+| Mean PRB (%) | `42.09` (`A4`) | `42.09` (`42.087509%` post-late) |
+| Sleeping cells | `MH4695-1,MH4799-1,MH5483-3,MH5558-1,MH9234-1,MH9451-3` (`A5`) | Unchanged in `evaluation.json` baseline snapshot |
 
 ---
 
@@ -219,40 +229,50 @@ Result on the real dataset: **`6` confirmed high-confidence sleeping cells (`A5`
 
 ---
 
-## 15. Evaluation & Change-Request Baseline Snapshot (`evaluation.py`)
+## 15. Evaluation, State Persistence & Incremental Change Request (`evaluation.py`, `pipeline.py`)
 
-`src/noc/evaluation.py::build_evaluation()` reads `data/output/*.json` (without re-implementing pipeline business rules) to compute `A1..A5` and writes:
+### Persisted State & Incremental `--late` Processing
+After the baseline run, `src/noc/pipeline.py` persists immutable baseline snapshots (`*_baseline.json`) and incremental state under `data/output/state/` (`clean_series.json` via `late.write_clean_series`, `traffic_by_cell.json`, `down_runs.json`, `prb_by_cell.json`, `status_by_cell.json`, `incidents_by_site.json`, and `meta.json`).
 
-- `data/output/evaluation.json`: Current evaluation (`A6` and `A7` set to `"PENDING"`).
-- `data/output/evaluation_baseline.json`: Snapshot of original `A1..A5` values (`overwrite_baseline=False` by default) so baseline metrics remain preserved for side-by-side comparison once change-request late rows (`R1`) and the 3-interval rule are applied.
+Running `python -m noc.pipeline --late data/raw/kpi_late.csv`:
+1. Streams `kpi_late.csv` (`96` rows, >2 hours late, including `CHARLIE` ratios scaled x100) through `ingest.iter_readings` and calls `late.merge_late_rows` (`R1`: higher `ingest_seq` wins per `(cell_id, ts)`).
+2. Identifies **`33` dirty cells** (and **`21` affected sites**), updating clean readings from `272,759` to **`272,828`** (`278,409` total raw rows read, `5,581` duplicates removed).
+3. Recomputes traffic, PRB stats, `U/D/P/M` status strings, and `find_cell_runs` (with `rules.change_request.min_consecutive_down = 3`) **only for dirty cells**, reusing persisted `down_runs.json` entries (filtered to `n_intervals >= 3`) for clean cells.
+4. Consolidates and classifies incidents **only for affected sites**, revealing unplanned outage `INC-0013` on **`MH9272`** (`2026-12-08T12:25:00Z` to `2026-12-08T13:00:00Z`, `35` min across `MH9272-1`, `MH9272-2`, `MH9272-3`) only after late rows fill the gap, while dropping 2-interval runs under the stricter `min_consecutive_down=3` rule (`20` total incidents: `7 PLANNED`, `13 UNPLANNED`).
+
+### Baseline Snapshot & Side-by-Side Evaluation
+`src/noc/evaluation.py::build_evaluation()` keeps **`A1..A5`** locked to `data/output/evaluation_baseline.json` (`A1=272759`, `A2=74753.0`, `A3=17`, `A4=42.09`, `A5="MH4695-1,MH4799-1,MH5483-3,MH5558-1,MH9234-1,MH9451-3"`) while computing post-change-request **`A6 = 74755.5`** and **`A7 = 13`**. Running `python -m noc.evaluation` prints `evaluation.json` together with a side-by-side `Baseline` vs `Change Request` comparison table (`format_comparison`).
 
 ---
 
 ## 16. Multiprocessing Benchmark (`benchmark.py`)
 
-Measured on Windows 11 (`Windows-11-10.0.26300-SP0`), Python `3.12.5`, `16` logical CPUs across the full `278,313`-row dataset (`data/output/benchmark.json`):
+Measured on Windows 11 (`Windows-11-10.0.26300-SP0`), Python `3.12.5`, `16` logical CPUs across the full `278,313`-row baseline dataset (`data/output/benchmark.json`) and incremental `96`-row `kpi_late.csv` run (`data/output/benchmark_late.json`):
 
-| Workers | Rows | Elapsed Seconds | Throughput (`rows_per_sec`) | Output Parity vs 1-Worker |
-| --- | --- | --- | --- | --- |
-| `1` | `278,313` | `3.066` | `90,773.98` | Baseline |
-| `4` | `278,313` | `3.146653` | `88,447.31` | Identical (`traffic_per_cell`, `prb_summary`, `status_matrix`, `incidents`, `clean_readings`) |
+| Run | Workers | Rows | Elapsed Seconds | Throughput (`rows_per_sec`) | Output Parity vs 1-Worker |
+| --- | --- | --- | --- | --- | --- |
+| Baseline (`kpi_5min.csv`) | `1` | `278,313` | `3.066` | `90,773.98` | Baseline |
+| Baseline (`kpi_5min.csv`) | `4` | `278,313` | `3.146653` | `88,447.31` | Identical (`traffic_per_cell`, `prb_summary`, `status_matrix`, `incidents`, `clean_readings`) |
+| Incremental (`--late kpi_late.csv`) | `1` | `96` | `3.297924` | `29.11` | Baseline late |
+| Incremental (`--late kpi_late.csv`) | `4` | `96` | `3.77546` | `25.43` | Identical to 1-worker and full recompute from both files |
 
-*Engineering note*: On Windows (`spawn` multiprocessing start method), spawning 4 worker processes and pickling `278k` batches over IPC queues takes slightly more wall time than 1 worker for a ~3s dataset (~22 ms difference in this run). Deterministic `zlib.crc32` routing + `sorted(cell_id)` merging guarantees bit-identical outputs regardless of worker count.
+*Engineering note*: On Windows (`spawn` multiprocessing start method), spawning 4 worker processes and pickling batches/state dominates runtime for a ~3s dataset, while deterministic `zlib.crc32` routing + `sorted(cell_id)` merging guarantees bit-identical outputs regardless of worker count.
 
 ---
 
 ## 17. Output Artifacts Specification (`data/output/`)
 
-Running the pipeline populates `data/output/` with:
+Running the pipeline and incremental `--late` step populates `data/output/` with:
 
-- `clean_summary.json`: `rows_read`, `clean_readings`, `duplicates_removed`, `late_rows`, `dedupe_seconds`, `total_seconds`, `missing_prb_readings`, `workers`
-- `traffic_per_cell.json`: Map of `cell_id -> total_dl_bytes` (`480` entries)
-- `prb_summary.json`: `sum`, `count`, `mean`
-- `status_matrix.json`: Map of `cell_id -> 576-char U/D/P/M string`
-- `incidents.json`: Consolidated sorted list of `24` incident records with per-cell evidence
-- `sleeping_cells.json`: List of `6` confirmed sleeping-cell diagnostics
-- `evaluation.json` & `evaluation_baseline.json`: `A1..A7` evaluation and immutable `A1..A5` snapshot
-- `benchmark.json`: `1` vs `4` worker timing and environment metadata
+- `clean_summary.json` (+ `clean_summary_baseline.json`): `rows_read`, `clean_readings`, `duplicates_removed`, `late_rows`, `dedupe_seconds`, `total_seconds`, `missing_prb_readings`, `workers`
+- `traffic_per_cell.json` (+ `traffic_per_cell_baseline.json`): Map of `cell_id -> total_dl_bytes` (`480` entries)
+- `prb_summary.json` (+ `prb_summary_baseline.json`): `sum`, `count`, `mean`
+- `status_matrix.json` (+ `status_matrix_baseline.json`): Map of `cell_id -> 576-char U/D/P/M string`
+- `incidents.json` (+ `incidents_baseline.json`): Consolidated sorted incident records (`24` baseline / `20` post-CR) with per-cell evidence
+- `sleeping_cells.json` (+ `sleeping_cells_baseline.json`): Confirmed sleeping-cell diagnostics (`6` baseline cells)
+- `evaluation.json` & `evaluation_baseline.json`: `A1..A7` evaluation (`A6=74755.5`, `A7=13`) and immutable `A1..A5` baseline snapshot
+- `benchmark.json` & `benchmark_late.json`: `1` vs `4` worker timing and environment metadata
+- `state/`: Persisted incremental state (`clean_series.json`, `traffic_by_cell.json`, `down_runs.json`, `prb_by_cell.json`, `status_by_cell.json`, `incidents_by_site.json`, `meta.json`)
 
 ---
 
@@ -268,7 +288,7 @@ FastAPI serves pipeline outputs from `data/output/` and cell metadata from `data
 - `GET /api/sleeping-cells` — Confirmed sleeping cells (`{"sleeping_cells": [...]}`)
 - `GET /api/evaluation` & `GET /api/benchmark` — Evaluation report (`A1..A7`) and `1` vs `4` worker benchmark records
 
-**Central `handover_ref` enforcement**: A single HTTP middleware (`handover_ref_middleware`) plus exception handlers (`StarletteHTTPException`, `RequestValidationError`, and `Exception`) inject `"handover_ref": "NOC-5346"` at the top level of **every** JSON response—including `404` (`GET /api/incidents/missing`), `422` validation errors, and unhandled `500` errors. Collection responses are wrapped in named objects (e.g., `{"incidents": [...]}`) so the top-level key can always be attached.
+**Central `handover_ref` enforcement**: A single HTTP middleware (`handover_ref_middleware`) plus exception handlers (`StarletteHTTPException`, `RequestValidationError`, and `Exception`) inject `"handover_ref": "NOC-5346"` at the top level of **every** JSON response—including `404` (`GET /api/incidents/missing`), `422` validation errors, unhandled `500` errors, and post-change-request `/api/evaluation` payloads (where `A6=74755.5`, `A7=13`, and `"baseline"` preserves `A1..A5`). Collection responses are wrapped in named objects (e.g., `{"incidents": [...]}`) so the top-level key can always be attached.
 
 ---
 
@@ -286,9 +306,9 @@ Built with **Next.js 15**, **App Router**, **TypeScript**, and **Tailwind CSS** 
 
 ## 20. Testing & Verification Suite (`tests/`)
 
-All `55` unit and end-to-end integration tests pass on Python 3.12 (`pytest tests/ -v`):
+All `58` unit and end-to-end integration tests pass on Python 3.12 (`pytest tests/ -v`):
 
-- Unit suites: `test_ingest.py`, `test_dedupe.py`, `test_ordering.py`, `test_traffic.py`, `test_incidents.py`, `test_maintenance.py`, `test_late.py`, `test_pipeline.py`, `test_sleeping.py`, `test_evaluation.py`, `test_api.py` (iterates every FastAPI route + `404` + `422` + `500` checking `handover_ref`).
+- Unit suites: `test_ingest.py`, `test_dedupe.py`, `test_ordering.py`, `test_traffic.py`, `test_incidents.py`, `test_maintenance.py`, `test_late.py`, `test_pipeline.py` (including incremental `--late` vs full recompute from combined CSVs, `1` vs `4` worker late parity, real-data `A6`/`A7` + `MH9272` verification), `test_sleeping.py`, `test_evaluation.py` (baseline snapshot preservation alongside `A6`/`A7` and `format_comparison`), `test_api.py` (iterates every FastAPI route + `404` + `422` + `500` checking `handover_ref`).
 - End-to-end integration suite (`tests/test_integration.py`): Runs 1-worker and 4-worker pipelines directly on `data/raw/`, verifies byte/JSON parity across all deterministic artifacts, verifies `sleeping_cells` and `evaluation` (`A1..A5`), and verifies FastAPI responses against real outputs.
 
 ---
@@ -298,7 +318,7 @@ All `55` unit and end-to-end integration tests pass on Python 3.12 (`pytest test
 ### Prerequisites
 - Python `>= 3.11` (verified on Python `3.12.5`)
 - Node.js `>= 20` & `npm` (for `web/`)
-- Raw data files placed in `data/raw/`: `kpi_5min.csv`, `cells.csv`, `maintenance.csv`
+- Raw data files placed in `data/raw/`: `kpi_5min.csv`, `kpi_late.csv`, `cells.csv`, `maintenance.csv`
 
 ### 1) Create Virtual Environment & Install Backend Dependencies
 
@@ -314,11 +334,17 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-### 2) Run Full Streaming Pipeline, Benchmark, Sleeping Detection & Evaluation
+### 2) Run Full Streaming Pipeline, Change-Request Late Merge, Benchmark & Evaluation
 
 ```powershell
-# Runs 4-worker pipeline, 1 vs 4 worker benchmark, sleeping detection, and A1..A7 evaluation:
+# 1. Baseline 4-worker pipeline, benchmark, sleeping detection, and A1..A5 snapshot + persisted state:
 .venv\Scripts\python.exe scripts/run_pipeline.py --workers 4 --benchmark
+
+# 2. Apply incremental Change Request (kpi_late.csv + min_consecutive_down=3) and compute A6/A7:
+$env:PYTHONPATH = "src"
+.venv\Scripts\python.exe -m noc.pipeline --late data/raw/kpi_late.csv --workers 4
+.venv\Scripts\python.exe -m noc.evaluation
+.venv\Scripts\python.exe -m noc.benchmark --late data/raw/kpi_late.csv
 
 # Optional data inspection scripts:
 .venv\Scripts\python.exe scripts/inspect_data.py --data-dir data/raw --dictionary data/raw/DATA_DICTIONARY.md
@@ -352,7 +378,7 @@ npm run dev
 ## 22. Known Limitations, Design Trade-offs & Features Cut / Deferred
 
 - **No Geographic Map**: Excluded because `data/raw/cells.csv` has zero latitude/longitude coordinates; fabricating site coordinates is prohibited by spec.
-- **Change-Request Checks `A6` & `A7` Deferred**: Remain `"PENDING"` (`evaluation.json`) while `src/noc/late.py` implements the `R1`/gap merge logic ready for the follow-on late-row batch and 3-interval outage rule (`config.yaml::rules.change_request`).
+- **Sleeping-Cell Re-scoring on `--late`**: `A5` and `sleeping_cells.json` intentionally remain locked to the validated Day 1 / Day 2 baseline detection (`MH4695-1`, `MH4799-1`, `MH5483-3`, `MH5558-1`, `MH9234-1`, `MH9451-3`); the `33` dirty cells in `kpi_late.csv` fill reporting gaps and uncover outage `MH9272`.
 - **Standalone Maintenance Endpoint Not Exposed**: Maintenance classification is surfaced through incident `classification`/`ticket` fields; there is no dedicated `/api/maintenance` endpoint (`data/raw/maintenance.csv` windows are therefore not directly listed via REST).
 - **Near-Misses List**: `src/noc/sleeping.py` and `scripts/explore_sleeping.py` separate sub-threshold `near_misses` cleanly in memory/stdout, but `data/output/sleeping_cells.json` and `GET /api/sleeping-cells` emit only the confirmed `A5` sleeping cells to prevent false positives in downstream evaluation.
 - **Next.js Proxy Mode**: The Next.js UI proxies `/api/:path*` via `web/next.config.ts` to `:8000` (overridable via `NEXT_PUBLIC_API_BASE` in `web/.env.local`), requiring the Node.js Next server rather than a standalone static-HTML export.

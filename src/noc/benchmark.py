@@ -6,11 +6,13 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
-from .pipeline import run_pipeline
+from .pipeline import apply_late_rows, run_pipeline
 
 
 def collect_environment() -> dict[str, Any]:
@@ -64,6 +66,62 @@ def run_benchmark(
     return records
 
 
+def run_late_benchmark(
+    late_path: str | Path = "data/raw/kpi_late.csv",
+    cells_path: str | Path | None = "data/raw/cells.csv",
+    maintenance_path: str | Path | None = "data/raw/maintenance.csv",
+    output_dir: str | Path = "data/output",
+    config_path: str | Path | None = "config.yaml",
+    worker_counts: Sequence[int] = (1, 4),
+) -> list[dict[str, Any]]:
+    """Benchmark incremental --late processing on isolated copies of persisted state."""
+    out_path = Path(output_dir)
+    if not (out_path / "state" / "clean_series.json").is_file():
+        raise FileNotFoundError(
+            f"Missing persisted state at {out_path / 'state'}; run main pipeline first."
+        )
+
+    env = collect_environment()
+    records: list[dict[str, Any]] = []
+    with open(late_path, "r", encoding="utf-8") as handle:
+        late_rows_count = max(0, sum(1 for _ in handle) - 1)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for workers in worker_counts:
+            work_dir = tmp_root / f"w_{workers}"
+            shutil.copytree(out_path / "state", work_dir / "state")
+            for name in ("sleeping_cells.json", "evaluation_baseline.json"):
+                src_file = out_path / name
+                if src_file.is_file():
+                    shutil.copy2(src_file, work_dir / name)
+
+            result = apply_late_rows(
+                late_path=late_path,
+                cells_path=cells_path,
+                maintenance_path=maintenance_path,
+                output_dir=work_dir,
+                config_path=config_path,
+                workers=workers,
+            )
+            seconds = float(result.total_seconds)
+            rows_per_sec = round(late_rows_count / seconds, 2) if seconds > 0 else 0.0
+            records.append(
+                {
+                    "workers": workers,
+                    "rows": late_rows_count,
+                    "seconds": round(seconds, 6),
+                    "rows_per_sec": rows_per_sec,
+                    "env": dict(env),
+                }
+            )
+
+    with open(out_path / "benchmark_late.json", "w", encoding="utf-8") as handle:
+        json.dump(records, handle, indent=2)
+
+    return records
+
+
 def _ensure_src_on_path() -> None:
     src_dir = str(Path(__file__).resolve().parents[1])
     if src_dir not in sys.path:
@@ -83,16 +141,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-dir", default="data/output")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--workers", nargs="+", type=int, default=[1, 4])
+    parser.add_argument("--late", default=None, help="Optional late CSV to benchmark incrementally.")
     args = parser.parse_args(argv)
 
-    records = run_benchmark(
-        kpi_path=args.kpi,
-        cells_path=args.cells,
-        maintenance_path=args.maintenance,
-        output_dir=args.output_dir,
-        config_path=args.config,
-        worker_counts=args.workers,
-    )
+    if args.late is not None:
+        records = run_late_benchmark(
+            late_path=args.late,
+            cells_path=args.cells,
+            maintenance_path=args.maintenance,
+            output_dir=args.output_dir,
+            config_path=args.config,
+            worker_counts=args.workers,
+        )
+    else:
+        records = run_benchmark(
+            kpi_path=args.kpi,
+            cells_path=args.cells,
+            maintenance_path=args.maintenance,
+            output_dir=args.output_dir,
+            config_path=args.config,
+            worker_counts=args.workers,
+        )
     print(json.dumps(records, indent=2))
     return 0
 

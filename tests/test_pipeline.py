@@ -756,3 +756,190 @@ def test_charlie_prb_normalisation_at_ingest_and_pipeline(tmp_path: Path) -> Non
     assert res.prb_summary["sum"] == pytest.approx(50.5)
     assert res.prb_summary["mean"] == pytest.approx(25.25)
 
+
+def test_incremental_late_matches_full_recompute_and_1_vs_4_workers(tmp_path: Path) -> None:
+    import shutil
+
+    from noc.evaluation import build_evaluation as eval_build
+    from noc.pipeline import run_pipeline
+
+    paths = _write_synthetic_dataset(tmp_path / "raw")
+    config_text = paths["config"].read_text(encoding="utf-8") + (
+        "\nrules:\n  baseline:\n    min_consecutive_down: 2\n  change_request:\n    min_consecutive_down: 3\n"
+    )
+    paths["config"].write_text(config_text, encoding="utf-8")
+
+    # Late rows:
+    # 1) S2_C1 at 00:10Z (avail_sec=0) fills gap joining 00:05, 00:15, 00:20 into a 4-interval run (>= 3).
+    # 2) S2_C1 at 00:25Z with HIGHER ingest_seq replaces reading and increases traffic to 10_000_000.
+    # 3) S1_C1 at 00:00Z with LOWER ingest_seq=5 (baseline seq=20) must be discarded by R1.
+    late_path = tmp_path / "raw" / "kpi_late.csv"
+    late_rows = [
+        "ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec",
+        "100,2026-12-07T00:10:00Z,S2_C1,5000000,0.0,10,0,20,0",
+        "101,2026-12-07T00:25:00Z,S2_C1,10000000,25.0,10,0,20,300",
+        "5,2026-12-07T00:00:00Z,S1_C1,999999999,99.0,10,0,20,300",
+    ]
+    late_path.write_text("\n".join(late_rows) + "\n", encoding="utf-8")
+
+    # Run baseline into out_base, initialize baseline evaluation snapshot, then clone for 1 vs 4 workers.
+    out_1 = tmp_path / "out_inc_1"
+    run_pipeline(
+        kpi_path=paths["kpi"],
+        cells_path=paths["cells"],
+        maintenance_path=paths["maintenance"],
+        output_dir=out_1,
+        config_path=paths["config"],
+        workers=4,
+    )
+    assert (out_1 / "state" / "clean_series.json").is_file()
+    assert (out_1 / "state" / "traffic_by_cell.json").is_file()
+    assert (out_1 / "state" / "down_runs.json").is_file()
+    assert (out_1 / "incidents_baseline.json").is_file()
+    baseline_ev = eval_build(output_dir=out_1, config_path=paths["config"])
+    assert baseline_ev["A3"] == 1
+    assert baseline_ev["A6"] == "PENDING"
+
+    out_4 = tmp_path / "out_inc_4"
+    shutil.copytree(out_1, out_4)
+
+    baseline_inc_bytes = (out_4 / "incidents_baseline.json").read_bytes()
+
+    # Run incremental --late with 1 worker and 4 workers.
+    res_inc_1 = run_pipeline(
+        cells_path=paths["cells"],
+        maintenance_path=paths["maintenance"],
+        output_dir=out_1,
+        config_path=paths["config"],
+        workers=1,
+        late_path=late_path,
+    )
+    res_inc_4 = run_pipeline(
+        cells_path=paths["cells"],
+        maintenance_path=paths["maintenance"],
+        output_dir=out_4,
+        config_path=paths["config"],
+        workers=4,
+        late_path=late_path,
+    )
+
+    # Full recompute from combined baseline + late CSV using min_consecutive_down=3.
+    combined_path = tmp_path / "raw" / "kpi_combined.csv"
+    base_lines = paths["kpi"].read_text(encoding="utf-8").splitlines()
+    combined_path.write_text(
+        "\n".join(base_lines + late_rows[1:]) + "\n", encoding="utf-8"
+    )
+    out_full = tmp_path / "out_full"
+    run_pipeline(
+        kpi_path=combined_path,
+        cells_path=paths["cells"],
+        maintenance_path=paths["maintenance"],
+        output_dir=out_full,
+        config_path=paths["config"],
+        workers=4,
+        min_consecutive_down=3,
+    )
+
+    for filename in (
+        "traffic_per_cell.json",
+        "prb_summary.json",
+        "status_matrix.json",
+        "incidents.json",
+    ):
+        d1 = json.loads((out_1 / filename).read_text(encoding="utf-8"))
+        d4 = json.loads((out_4 / filename).read_text(encoding="utf-8"))
+        df = json.loads((out_full / filename).read_text(encoding="utf-8"))
+        assert d1 == d4, f"{filename} differed between 1-worker and 4-worker late runs"
+        assert d4 == df, f"{filename} incremental differed from full recompute"
+
+    cs_1 = json.loads((out_1 / "clean_summary.json").read_text(encoding="utf-8"))
+    cs_4 = json.loads((out_4 / "clean_summary.json").read_text(encoding="utf-8"))
+    cs_full = json.loads((out_full / "clean_summary.json").read_text(encoding="utf-8"))
+    for key in ("rows_read", "clean_readings", "duplicates_removed", "missing_prb_readings"):
+        assert cs_1[key] == cs_4[key] == cs_full[key]
+
+    # Baseline copies and A3 baseline remain unchanged.
+    assert (out_4 / "incidents_baseline.json").read_bytes() == baseline_inc_bytes
+    ev_after = json.loads((out_4 / "evaluation.json").read_text(encoding="utf-8"))
+    ev_base_after = json.loads((out_4 / "evaluation_baseline.json").read_text(encoding="utf-8"))
+    assert ev_base_after["A3"] == 1
+    assert ev_after["A3"] == 1
+    assert ev_after["A6"] == round(res_inc_4.total_traffic_gb, 2)
+    assert ev_after["A7"] == 1
+    assert res_inc_1.total_traffic_gb == pytest.approx(res_inc_4.total_traffic_gb)
+
+
+def test_real_dataset_incremental_late_matches_full_recompute(tmp_path: Path) -> None:
+    real_kpi = REPO_ROOT / "data" / "raw" / "kpi_5min.csv"
+    real_late = REPO_ROOT / "data" / "raw" / "kpi_late.csv"
+    real_cells = REPO_ROOT / "data" / "raw" / "cells.csv"
+    real_maint = REPO_ROOT / "data" / "raw" / "maintenance.csv"
+    real_cfg = REPO_ROOT / "config.yaml"
+    if not (real_kpi.is_file() and real_late.is_file()):
+        pytest.skip("Real dataset files not available.")
+
+    from noc.evaluation import build_evaluation as eval_build
+    from noc.pipeline import run_pipeline
+
+    out_inc = tmp_path / "inc"
+    run_pipeline(
+        kpi_path=real_kpi,
+        cells_path=real_cells,
+        maintenance_path=real_maint,
+        output_dir=out_inc,
+        config_path=real_cfg,
+        workers=4,
+    )
+    eval_build(output_dir=out_inc, config_path=real_cfg)
+
+    res_inc = run_pipeline(
+        cells_path=real_cells,
+        maintenance_path=real_maint,
+        output_dir=out_inc,
+        config_path=real_cfg,
+        workers=4,
+        late_path=real_late,
+    )
+
+    combined = tmp_path / "combined.csv"
+    with open(combined, "w", encoding="utf-8") as out_h:
+        with open(real_kpi, "r", encoding="utf-8") as base_h:
+            for line in base_h:
+                out_h.write(line)
+        with open(real_late, "r", encoding="utf-8") as late_h:
+            next(late_h)
+            for line in late_h:
+                out_h.write(line)
+
+    out_full = tmp_path / "full"
+    run_pipeline(
+        kpi_path=combined,
+        cells_path=real_cells,
+        maintenance_path=real_maint,
+        output_dir=out_full,
+        config_path=real_cfg,
+        workers=4,
+        min_consecutive_down=3,
+    )
+
+    for filename in (
+        "traffic_per_cell.json",
+        "prb_summary.json",
+        "status_matrix.json",
+        "incidents.json",
+    ):
+        assert json.loads((out_inc / filename).read_text(encoding="utf-8")) == json.loads(
+            (out_full / filename).read_text(encoding="utf-8")
+        ), f"Real {filename} incremental differed from full recompute"
+
+    assert res_inc.clean_summary["clean_readings"] == 272828
+    ev = json.loads((out_inc / "evaluation.json").read_text(encoding="utf-8"))
+    assert ev["A3"] == 17
+    assert ev["A6"] == 74755.5
+    assert ev["A7"] == 13
+    incs = json.loads((out_inc / "incidents.json").read_text(encoding="utf-8"))
+    mh9272 = [i for i in incs if i["site_id"] == "MH9272"]
+    assert len(mh9272) == 1
+    assert mh9272[0]["start"] == "2026-12-08T12:25:00Z"
+    assert mh9272[0]["end"] == "2026-12-08T13:00:00Z"
+
