@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections import defaultdict
 from dataclasses import dataclass
@@ -393,17 +394,31 @@ def run_sleeping_detection(
     config = load_config(config_path) if Path(config_path).is_file() else Config()
     cells = load_cells(cells_path)
     windows_by_site = load_windows(maintenance_path)
-    clean_map = resolve_duplicates(iter_readings(kpi_path))
+    vendor_by_cell = {cid: cell.vendor for cid, cell in cells.items()}
+    sig = inspect.signature(iter_readings)
+    readings_iter = (
+        iter_readings(kpi_path, vendor_by_cell)
+        if ("vendor_by_cell" in sig.parameters or len(sig.parameters) >= 2)
+        else iter_readings(kpi_path)
+    )
+    clean_map = resolve_duplicates(readings_iter)
     series_by_cell = build_series(clean_map.values())
 
     traffic_by_cell: dict[str, list[int]] = {}
     all_runs = []
+    find_sig = inspect.signature(find_cell_runs)
+    accepts_site_id = "site_id" in find_sig.parameters
     for cell_id, series in sorted(series_by_cell.items()):
         traffic_by_cell[cell_id] = compute_traffic(series)
         site_id = cells[cell_id].site_id if cell_id in cells else ""
-        all_runs.extend(
-            find_cell_runs(series, config.interval_minutes, config.min_consecutive_down, site_id=site_id)
-        )
+        if accepts_site_id:
+            all_runs.extend(
+                find_cell_runs(series, config.interval_minutes, config.min_consecutive_down, site_id=site_id)
+            )
+        else:
+            all_runs.extend(
+                find_cell_runs(series, config.interval_minutes, config.min_consecutive_down)
+            )
 
     incidents = consolidate(all_runs)
     analysis = analyze_sleeping_cells(

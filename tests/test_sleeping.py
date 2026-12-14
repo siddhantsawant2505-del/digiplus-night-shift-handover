@@ -115,7 +115,7 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     "ingest.py": '''
 from __future__ import annotations
 from pathlib import Path
-def iter_readings(path: str | Path):
+def iter_readings(path: str | Path, vendor_by_cell=None):
     return iter(())
 def load_cells(path: str | Path):
     return {}

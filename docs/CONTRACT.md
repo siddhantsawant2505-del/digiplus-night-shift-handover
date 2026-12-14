@@ -20,7 +20,7 @@ models.py:
     ("PLANNED"|"UNPLANNED"), n_cells:int, evidence:list[dict], ticket:str|None
 config.py: dataclass Config loaded from config.yaml: interval_minutes=5, min_consecutive_down=2,
   workers=4, handover_ref="NOC-5346", bytes_per_gb=1_000_000_000, sleeping-cell thresholds.
-ingest.py:   iter_readings(path) -> Iterator[Reading]   (streaming, csv module, no pandas)
+ingest.py:   iter_readings(path, vendor_by_cell: Mapping[str, str] | None = None) -> Iterator[Reading]   (streaming, csv module, no pandas; CHARLIE prb_util * 100)
              load_cells(path) -> dict[str, Cell];  load_windows(path) -> dict[str, list[Window]]
 dedupe.py:   resolve_duplicates(readings: Iterable[Reading]) -> dict[tuple[str, datetime], Reading]
              (keep max ingest_seq per (cell_id, ts))
@@ -46,3 +46,12 @@ incidents.json       list of Incident dicts
 sleeping_cells.json  list of {cell_id, site_id, reasons, evidence}
 evaluation.json      {A1..A7, A6/A7 = "PENDING"}
 benchmark.json       list of {workers, rows, seconds, rows_per_sec, env}
+
+- prb_util scale differs by vendor (data dictionary is WRONG here: it says BRAVO sends a 0-1 ratio;
+  the data shows CHARLIE does). ALPHA and BRAVO send percent (0-100). CHARLIE sends a 0-1 ratio.
+  Normalise at ingest: if vendor == "CHARLIE": prb_pct = prb_util * 100. Empty stays None.
+  The normalised value is what every consumer (A4, sleeping cells, dashboard) sees.
+- Output contract addendum from the data dictionary: every JSON document must include top-level
+  "handover_ref": "NOC-5346".
+- Maintenance windows are approved, not proof of work. Classification only checks the incident
+  falls fully inside the window; never assume an outage happened because a window exists.

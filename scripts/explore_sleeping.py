@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 from collections import defaultdict
@@ -77,7 +78,14 @@ def main() -> int:
 
     cells = load_cells(cells_path)
     windows_by_site = load_windows(maint_path)
-    clean_map = resolve_duplicates(iter_readings(kpi_path))
+    vendor_by_cell = {cid: cell.vendor for cid, cell in cells.items()}
+    sig = inspect.signature(iter_readings)
+    readings_iter = (
+        iter_readings(kpi_path, vendor_by_cell)
+        if ("vendor_by_cell" in sig.parameters or len(sig.parameters) >= 2)
+        else iter_readings(kpi_path)
+    )
+    clean_map = resolve_duplicates(readings_iter)
     series_by_cell = build_series(clean_map.values())
 
     traffic_by_cell: dict[str, list[int]] = {}

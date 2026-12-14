@@ -193,6 +193,14 @@ def _worker_main(
         result_queue.put(("error", worker_id, traceback.format_exc()))
 
 
+def _iter_readings_with_vendors(kpi_path: str | Path, vendor_by_cell: dict[str, str]) -> Iterator[Reading]:
+    """Call ingest.iter_readings, passing vendor_by_cell when supported by its signature."""
+    sig = inspect.signature(iter_readings)
+    if "vendor_by_cell" in sig.parameters or len(sig.parameters) >= 2:
+        return iter_readings(kpi_path, vendor_by_cell)
+    return iter_readings(kpi_path)
+
+
 def _put_with_liveness(q: Any, item: Any, proc: Any) -> None:
     """Put an item on a bounded queue without hanging if the worker dies."""
     while True:
@@ -274,10 +282,11 @@ def run_pipeline(
     for proc in processes:
         proc.start()
 
+    vendor_by_cell = {cid: cell.vendor for cid, cell in cells.items()}
     partials: list[dict[str, Any]] = []
     try:
         buffers: list[list[Reading]] = [[] for _ in range(n_workers)]
-        for reading in iter_readings(kpi_path):
+        for reading in _iter_readings_with_vendors(kpi_path, vendor_by_cell):
             wid = route_worker(reading.cell_id, n_workers)
             buf = buffers[wid]
             buf.append(reading)

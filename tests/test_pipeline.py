@@ -10,7 +10,7 @@ import sys
 import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Mapping
 
 import pytest
 
@@ -117,7 +117,7 @@ from __future__ import annotations
 import csv
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Mapping
 from zoneinfo import ZoneInfo
 from .models import Cell, Reading, Window
 
@@ -133,16 +133,27 @@ def _parse_ist(text: str) -> datetime:
         dt = dt.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
     return dt.astimezone(timezone.utc)
 
-def iter_readings(path: str | Path) -> Iterator[Reading]:
+def iter_readings(
+    path: str | Path,
+    vendor_by_cell: Mapping[str, str] | None = None,
+) -> Iterator[Reading]:
+    vendors = vendor_by_cell or {}
     with open(path, "r", encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
+            cell_id = row["cell_id"].strip()
             prb_raw = (row["prb_util"] or "").strip()
+            if not prb_raw:
+                prb_val: float | None = None
+            else:
+                prb_val = float(prb_raw)
+                if vendors.get(cell_id) == "CHARLIE":
+                    prb_val *= 100.0
             yield Reading(
                 ingest_seq=int(row["ingest_seq"]),
                 ts=_parse_utc(row["ts"]),
-                cell_id=row["cell_id"].strip(),
+                cell_id=cell_id,
                 dl_bytes_total=int(row["dl_bytes_total"]),
-                prb_util=float(prb_raw) if prb_raw else None,
+                prb_util=prb_val,
                 rrc_conn=int(row["rrc_conn"]),
                 drop_calls=int(row["drop_calls"]),
                 call_attempts=int(row["call_attempts"]),
@@ -246,7 +257,7 @@ class CellRun:
     end: datetime
     intervals: int
 
-def find_cell_runs(series: list[Reading], interval_minutes: int, min_consecutive: int) -> list[CellRun]:
+def find_cell_runs(series: list[Reading], interval_minutes: int, min_consecutive: int, site_id: str | None = None) -> list[CellRun]:
     step = timedelta(minutes=interval_minutes)
     runs: list[CellRun] = []
     run_start: datetime | None = None
@@ -697,3 +708,51 @@ def test_empty_kpi_csv(tmp_path: Path) -> None:
     assert res.status_matrix == {}
     assert res.incidents == []
     assert res.sleeping_cells == []
+
+
+def test_charlie_prb_normalisation_at_ingest_and_pipeline(tmp_path: Path) -> None:
+    from noc.ingest import iter_readings
+    from noc.pipeline import run_pipeline
+
+    cells_path = tmp_path / "cells.csv"
+    cells_path.write_text(
+        "\n".join(
+            [
+                "cell_id,site_id,cluster,vendor,band_mhz,status,decommissioned_at",
+                "C_CHARLIE,S1,CL,CHARLIE,700,active,",
+                "C_ALPHA,S1,CL,ALPHA,1800,active,",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    kpi_path = tmp_path / "kpi.csv"
+    kpi_path.write_text(
+        "\n".join(
+            [
+                "ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec",
+                "1,2026-12-07T00:00:00Z,C_CHARLIE,1000,0.5,5,0,10,300",
+                "2,2026-12-07T00:05:00Z,C_ALPHA,1000,0.5,5,0,10,300",
+                "3,2026-12-07T00:10:00Z,C_CHARLIE,1000,,5,0,10,300",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    readings = list(iter_readings(kpi_path, {"C_CHARLIE": "CHARLIE", "C_ALPHA": "ALPHA"}))
+    assert readings[0].prb_util == pytest.approx(50.0)
+    assert readings[1].prb_util == pytest.approx(0.5)
+    assert readings[2].prb_util is None
+
+    res = run_pipeline(
+        kpi_path=kpi_path,
+        cells_path=cells_path,
+        maintenance_path=None,
+        output_dir=tmp_path / "out",
+        config_path=None,
+        workers=2,
+    )
+    assert res.prb_summary["count"] == 2
+    assert res.prb_summary["sum"] == pytest.approx(50.5)
+    assert res.prb_summary["mean"] == pytest.approx(25.25)
+
