@@ -141,9 +141,59 @@ python scripts/inspect_data.py --data-dir data/raw --dictionary data/raw/DATA_DI
 python scripts/inspect_pipeline.py --data-dir data/raw
 ```
 
-### 2.11 Pipeline entry point — `scripts/freebuff_pipeline.py`
+### 2.11 Two pipelines: which one stays
 
-One command runs all six steps and writes the output files:
+There are two pipelines. The other agent wrote `src/noc/pipeline.py` with
+`scripts/run_pipeline.py`. I wrote `scripts/freebuff_pipeline.py`. I ran both
+on the same raw files and compared every output.
+
+These agree exactly:
+
+| Output | Result |
+| --- | --- |
+| `traffic_per_cell` | 480 cells, every byte value equal |
+| `status_matrix` | 480 strings of 576 chars, no cell differs |
+| `incidents` | 24 incidents, 7 planned, same ids, times, classes, tickets, field names |
+| `prb_summary` | sum 11,421,551.14, count 271,391, mean 42.085 in both |
+
+These differ:
+
+| Item | My runner | The other pipeline |
+| --- | --- | --- |
+| `clean_summary` extra keys | `max_lag_minutes`, `cells_*`, `interval_minutes`, `prb_util_none`, `windows` | `total_seconds`, `missing_prb_readings`, `workers` |
+| late rows | 32,437 (against the newest time of all cells) | 30,762 (against the newest time of the same cell) |
+| dedupe seconds | 0.14, dedupe only | 3.4, includes worker start and stop |
+| number rounding | 6 decimals | full float |
+| `evaluation.json` | A1 to A7 as objects with a name and a status | A1 to A5 as single values, A6 and A7 `PENDING` |
+| `benchmark.json` | always written | only with `--benchmark` |
+| `handover_ref` | written by the pipeline | added by the API layer |
+| workers | single process | 1 to 4 worker processes |
+
+**Decision: keep `src/noc/pipeline.py` and `scripts/run_pipeline.py`.** It does
+everything my runner does, gives the same incidents and the same status
+strings, and it adds worker processes, a 1 versus 4 worker benchmark, the
+A1 to A7 evaluation and the API. My runner cannot do those. Two runners also
+cost double the upkeep and one more set of numbers to trust.
+
+I deleted `scripts/freebuff_pipeline.py`. It is still in the git history of
+this branch if you want it back. The rest of this document describes the
+modules, and those stay. The pipeline uses them.
+
+One point to check: `data/output/sleeping_cells.json` in the main repo lists
+6 cells and gives Day 1 versus Day 2 traffic. A fresh run of
+`scripts/run_pipeline.py` writes 0 cells in that file. So that file came from
+a different detector, not from the pipeline. Pick one detector before you
+hand over, or the number will change with the tool you use.
+
+Also, `scripts/run_pipeline.py` needs `src/noc/config.py`, `models.py`,
+`ingest.py`, `dedupe.py`, `ordering.py`, `traffic.py`, `incidents.py` and
+`maintenance.py` from my branch. Those files are not in the main repo
+checkout yet, so the script fails there with `No module named 'noc.config'`.
+I copied both trees into one folder to test, and then it ran.
+
+### 2.12 The runner I removed — record only
+
+This was my single-process runner. One command ran all six steps:
 
 ```
 python scripts/freebuff_pipeline.py --data-dir data/raw --output-dir data/output
@@ -176,7 +226,7 @@ bytes per hour, and few dropped calls. The thresholds in `config.yaml` are
 placeholders. With the current placeholders no cell qualifies, so
 `sleeping_cells.json` is empty.
 
-### 2.12 Documentation
+### 2.13 Documentation
 
 `docs/CONTRACT.md` now records the new `iter_readings(path, vendor_by_cell)`
 signature and the prb unit rule. `data/raw/DATA_DICTIONARY.md` has the
@@ -221,7 +271,35 @@ The data dictionary was wrong on one line only: the `prb_util` units for
 ALPHA, BRAVO and CHARLIE. It is corrected now, and the old text is kept in a
 note.
 
-## 5. Limits
+## 5. Run the pipeline and the API
+
+The pipeline reads `data/raw` and writes `data/output`:
+
+```
+python scripts/run_pipeline.py
+```
+
+On the real files it prints: 278,313 rows read, 272,759 clean, 5,554
+duplicates removed, 74,753 GB of traffic, mean prb 42.085, about 5 seconds.
+
+Start the API so it serves those JSON files:
+
+```
+python -m uvicorn noc.api.app:app --host 127.0.0.1 --port 8000 --app-dir src
+```
+
+Then open `http://127.0.0.1:8000/api/summary`, or use `curl`. The API reads
+`data/output` and `data/raw` from the folder you start it in, so start it in
+the project root.
+
+Endpoints: `/api/summary`, `/api/incidents`, `/api/incidents/{id}`,
+`/api/traffic`, `/api/cells`, `/api/cells/{cell_id}`, `/api/timeline`,
+`/api/sleeping-cells`, `/api/evaluation`, `/api/benchmark`. Every JSON answer
+contains `handover_ref: "NOC-5346"`, including the 404 answer.
+
+`fastapi` and `uvicorn` must be installed. They are in `requirements.txt`.
+
+## 6. Limits
 
 - The raw CSV files are not in this worktree. The scripts were run against the
   main project folder, and the tests use small CSV files made inside each test.
@@ -230,7 +308,7 @@ note.
 - `prb_util` values are a percentage after reading. Any later step that adds
   them together gets a percentage average, not a ratio.
 
-## 6. Commits on this branch
+## 7. Commits on this branch
 
 - `0ea4300` data classes and settings loader
 - `dc00be6` streaming reader, cells and maintenance windows
