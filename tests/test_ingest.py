@@ -12,12 +12,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from noc.config import load_config  # noqa: E402
 from noc.ingest import iter_readings, load_cells, load_windows  # noqa: E402
+from noc.models import Cell  # noqa: E402
 
 HEADER = (
     "ingest_seq,ts,cell_id,dl_bytes_total,prb_util,"
     "rrc_conn,drop_calls,call_attempts,avail_sec\n"
 )
 ROOT = Path(__file__).resolve().parents[1]
+VENDORS = {"C1": "ALPHA"}
 
 
 def write_csv(tmp_path: Path, name: str, body: str, header: str = HEADER) -> Path:
@@ -34,7 +36,7 @@ def test_iter_readings_parses_rows_and_empty_prb_is_none(tmp_path: Path) -> None
         "2,2026-12-07T00:05:00Z,C1,2000,,10,0,10,300\n",
     )
 
-    readings = list(iter_readings(path))
+    readings = list(iter_readings(path, VENDORS))
 
     assert [r.ingest_seq for r in readings] == [1, 2]
     assert all(r.ts.tzinfo is not None and r.ts.utcoffset() == timezone.utc.utcoffset(None) for r in readings)
@@ -52,7 +54,7 @@ def test_iter_readings_streams_and_does_not_read_whole_file(tmp_path: Path) -> N
         "2,not-a-time,C1,1000,1.0,10,0,10,300\n",
     )
 
-    stream = iter_readings(path)
+    stream = iter_readings(path, VENDORS)
 
     # Only the first row is needed, so the malformed second row is never parsed.
     first = next(stream)
@@ -65,7 +67,7 @@ def test_malformed_row_raises_with_line_number(tmp_path: Path) -> None:
     path = write_csv(tmp_path, "kpi.csv", "1,2026-12-07T00:00:00Z,C1,NaN,1.0,10,0,10,300\n")
 
     with pytest.raises(ValueError) as excinfo:
-        list(iter_readings(path))
+        list(iter_readings(path, VENDORS))
 
     assert "kpi.csv:2" in str(excinfo.value)
     assert "dl_bytes_total" in str(excinfo.value)
@@ -80,7 +82,7 @@ def test_missing_column_raises(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ValueError) as excinfo:
-        list(iter_readings(path))
+        list(iter_readings(path, VENDORS))
 
     assert "avail_sec" in str(excinfo.value)
 
@@ -131,6 +133,76 @@ def test_load_windows_rejects_end_before_start(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         load_windows(path)
+
+
+def test_charlie_ratio_is_scaled_to_percent(tmp_path: Path) -> None:
+    path = write_csv(
+        tmp_path,
+        "kpi.csv",
+        "1,2026-12-07T00:00:00Z,C9,1000,0.5,10,0,10,300\n",
+    )
+
+    reading = next(iter_readings(path, {"C9": "CHARLIE"}))
+
+    assert reading.prb_util == 50.0
+
+
+def test_alpha_percentage_is_kept_as_is(tmp_path: Path) -> None:
+    path = write_csv(
+        tmp_path,
+        "kpi.csv",
+        "1,2026-12-07T00:00:00Z,C1,1000,0.5,10,0,10,300\n",
+    )
+
+    reading = next(iter_readings(path, {"C1": "ALPHA"}))
+
+    assert reading.prb_util == 0.5
+
+
+def test_empty_prb_stays_none_for_ratio_vendor(tmp_path: Path) -> None:
+    path = write_csv(
+        tmp_path,
+        "kpi.csv",
+        "1,2026-12-07T00:00:00Z,C9,1000,,10,0,10,300\n",
+    )
+
+    reading = next(iter_readings(path, {"C9": "CHARLIE"}))
+
+    assert reading.prb_util is None
+
+
+def test_vendor_map_can_hold_cell_objects(tmp_path: Path) -> None:
+    path = write_csv(
+        tmp_path,
+        "kpi.csv",
+        "1,2026-12-07T00:00:00Z,C9,1000,0.4,10,0,10,300\n",
+    )
+    cell = Cell(
+        cell_id="C9",
+        site_id="S1",
+        cluster="CL-01",
+        vendor="CHARLIE",
+        band_mhz=2100,
+        status="active",
+        decommissioned_at=None,
+    )
+
+    reading = next(iter_readings(path, {"C9": cell}))
+
+    assert reading.prb_util == 40.0
+
+
+def test_unknown_vendor_with_prb_raises(tmp_path: Path) -> None:
+    path = write_csv(
+        tmp_path,
+        "kpi.csv",
+        "1,2026-12-07T00:00:00Z,C9,1000,0.4,10,0,10,300\n",
+    )
+
+    with pytest.raises(ValueError) as excinfo:
+        list(iter_readings(path, {}))
+
+    assert "no vendor for cell" in str(excinfo.value)
 
 
 def test_load_config() -> None:
