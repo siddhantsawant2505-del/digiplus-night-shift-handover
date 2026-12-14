@@ -271,7 +271,35 @@ The data dictionary was wrong on one line only: the `prb_util` units for
 ALPHA, BRAVO and CHARLIE. It is corrected now, and the old text is kept in a
 note.
 
-## 5. Limits
+## 5. Run the pipeline and the API
+
+The pipeline reads `data/raw` and writes `data/output`:
+
+```
+python scripts/run_pipeline.py
+```
+
+On the real files it prints: 278,313 rows read, 272,759 clean, 5,554
+duplicates removed, 74,753 GB of traffic, mean prb 42.085, about 5 seconds.
+
+Start the API so it serves those JSON files:
+
+```
+python -m uvicorn noc.api.app:app --host 127.0.0.1 --port 8000 --app-dir src
+```
+
+Then open `http://127.0.0.1:8000/api/summary`, or use `curl`. The API reads
+`data/output` and `data/raw` from the folder you start it in, so start it in
+the project root.
+
+Endpoints: `/api/summary`, `/api/incidents`, `/api/incidents/{id}`,
+`/api/traffic`, `/api/cells`, `/api/cells/{cell_id}`, `/api/timeline`,
+`/api/sleeping-cells`, `/api/evaluation`, `/api/benchmark`. Every JSON answer
+contains `handover_ref: "NOC-5346"`, including the 404 answer.
+
+`fastapi` and `uvicorn` must be installed. They are in `requirements.txt`.
+
+## 6. Limits
 
 - The raw CSV files are not in this worktree. The scripts were run against the
   main project folder, and the tests use small CSV files made inside each test.
@@ -280,7 +308,7 @@ note.
 - `prb_util` values are a percentage after reading. Any later step that adds
   them together gets a percentage average, not a ratio.
 
-## 6. Commits on this branch
+## 7. Commits on this branch
 
 - `0ea4300` data classes and settings loader
 - `dc00be6` streaming reader, cells and maintenance windows
