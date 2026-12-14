@@ -135,6 +135,7 @@ def _worker_main(
         cell_runs: list[Any] = []
 
         runs_takes_mapping = _find_runs_takes_mapping()
+        runs_accepts_site_id = "site_id" in inspect.signature(find_cell_runs).parameters
         if runs_takes_mapping and series_by_cell:
             cell_runs.extend(
                 find_cell_runs(series_by_cell, config.interval_minutes, config.min_consecutive_down)
@@ -157,9 +158,20 @@ def _worker_main(
                 )
 
             if not runs_takes_mapping:
-                cell_runs.extend(
-                    find_cell_runs(cell_series, config.interval_minutes, config.min_consecutive_down)
-                )
+                if runs_accepts_site_id:
+                    site_id = cells[cell_id].site_id if cell_id in cells else ""
+                    cell_runs.extend(
+                        find_cell_runs(
+                            cell_series,
+                            config.interval_minutes,
+                            config.min_consecutive_down,
+                            site_id=site_id,
+                        )
+                    )
+                else:
+                    cell_runs.extend(
+                        find_cell_runs(cell_series, config.interval_minutes, config.min_consecutive_down)
+                    )
 
             finding = evaluate_sleeping_cell(
                 cell_id=cell_id,
@@ -371,9 +383,10 @@ def run_pipeline(
     utc_min = datetime.min.replace(tzinfo=timezone.utc)
     all_runs.sort(
         key=lambda run: (
+            getattr(run, "site_id", ""),
             getattr(run, "cell_id", ""),
             getattr(run, "start", utc_min),
-            getattr(run, "end", utc_min),
+            getattr(run, "end_exclusive", getattr(run, "end", utc_min)),
         )
     )
     raw_incidents = _consolidate_runs(all_runs, cells)
