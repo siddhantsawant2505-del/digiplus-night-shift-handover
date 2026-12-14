@@ -1,7 +1,7 @@
 """Inspect the raw NOC data and compare it with the data dictionary.
 
 Usage:
-    python scripts/inspect_data.py [--data-dir data/raw]
+    python scripts/inspect_data.py [--data-dir data/raw] [--dictionary FILE]
 
 The script only reads files. It prints:
 
@@ -9,9 +9,11 @@ The script only reads files. It prints:
   * min/max of every numeric column
   * duplicate (cell_id, ts) pairs, and how many of them differ in dl_bytes_total
   * rows that arrive behind the running max timestamp, with the max lag
+  * whether ingest_seq increases down the file
   * distinct avail_sec values below 300
   * cells with fewer than 576 readings
   * last reading timestamp per decommissioned cell versus decommissioned_at
+  * prb_util range per vendor, to compare with the stated units
 
 Then it prints every statement from the data dictionary next to the observed
 values. It does not say which statement is wrong: it only shows both sides.
@@ -21,12 +23,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
 
 EXPECTED_INTERVALS = 576
 DOWN_AVAIL_SEC = 300
+CELL_ID_PATTERN = re.compile(r"^.+-\d+$")
 
 
 # --------------------------------------------------------------------------- #
@@ -51,6 +55,16 @@ def as_number(text: str) -> float | None:
         return None
 
 
+def as_int(text: str) -> int | None:
+    value = (text or "").strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
 def as_utc(moment: datetime | None) -> datetime | None:
     """Treat a naive maintenance time as IST and convert it to UTC."""
     if moment is None:
@@ -60,16 +74,6 @@ def as_utc(moment: datetime | None) -> datetime | None:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
     return moment.astimezone(ZoneInfo("UTC"))
-
-
-def as_int(text: str) -> int | None:
-    value = (text or "").strip()
-    if not value:
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None
 
 
 def fmt(value: float | int | None) -> str:
@@ -148,8 +152,9 @@ def scan_csv(path: Path) -> tuple[list[str], int, list[ColumnStats]]:
     return header, rows, stats
 
 
-def scan_kpi(path: Path) -> dict:
+def scan_kpi(path: Path, vendors: dict[str, str] | None = None) -> dict:
     """One streaming pass over kpi_5min.csv."""
+    vendors = vendors or {}
     per_cell_readings: dict[str, int] = {}
     per_cell_last_ts: dict[str, datetime] = {}
     duplicate_counter: dict[tuple[str, datetime], dict] = {}
@@ -163,6 +168,17 @@ def scan_kpi(path: Path) -> dict:
     rows = 0
     header: list[str] = []
 
+    seq_first: int | None = None
+    seq_last: int | None = None
+    seq_previous: int | None = None
+    seq_backwards = 0
+    seq_repeats = 0
+
+    cell_id_bad: list[str] = []
+    cell_id_bad_count = 0
+
+    vendor_prb: dict[str, dict] = {}
+
     with open(path, "r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         header = list(reader.fieldnames or [])
@@ -171,6 +187,23 @@ def scan_kpi(path: Path) -> dict:
             ts = parse_ts(row["ts"])
             cell_id = row["cell_id"]
             distinct_ts.add(ts)
+
+            seq = as_int(row["ingest_seq"])
+            if seq is not None:
+                if seq_first is None:
+                    seq_first = seq
+                seq_last = seq
+                if seq_previous is not None:
+                    if seq < seq_previous:
+                        seq_backwards += 1
+                    elif seq == seq_previous:
+                        seq_repeats += 1
+                seq_previous = seq
+
+            if not CELL_ID_PATTERN.match(cell_id):
+                cell_id_bad_count += 1
+                if len(cell_id_bad) < 10:
+                    cell_id_bad.append(cell_id)
 
             if ts_min is None or ts < ts_min:
                 ts_min = ts
@@ -193,15 +226,25 @@ def scan_kpi(path: Path) -> dict:
             if avail is not None and avail < DOWN_AVAIL_SEC:
                 avail_below.add(avail)
 
+            prb = as_number(row["prb_util"])
+            vendor = vendors.get(cell_id, "(not in cells.csv)")
+            entry = vendor_prb.setdefault(vendor, {"n": 0, "min": None, "max": None, "at_most_1": 0})
+            if prb is not None:
+                entry["n"] += 1
+                entry["min"] = prb if entry["min"] is None else min(entry["min"], prb)
+                entry["max"] = prb if entry["max"] is None else max(entry["max"], prb)
+                if prb <= 1.0:
+                    entry["at_most_1"] += 1
+
             dl = as_int(row["dl_bytes_total"])
             key = (cell_id, ts)
-            entry = duplicate_counter.get(key)
-            if entry is None:
+            duplicate = duplicate_counter.get(key)
+            if duplicate is None:
                 duplicate_counter[key] = {"count": 1, "first_dl": dl, "differs": False}
             else:
-                entry["count"] += 1
-                if dl != entry["first_dl"]:
-                    entry["differs"] = True
+                duplicate["count"] += 1
+                if dl != duplicate["first_dl"]:
+                    duplicate["differs"] = True
 
     duplicate_pairs = [entry for entry in duplicate_counter.values() if entry["count"] > 1]
     return {
@@ -219,6 +262,13 @@ def scan_kpi(path: Path) -> dict:
         "late_rows": late_rows,
         "max_lag_minutes": max_lag_minutes,
         "avail_below": sorted(avail_below),
+        "seq_first": seq_first,
+        "seq_last": seq_last,
+        "seq_backwards": seq_backwards,
+        "seq_repeats": seq_repeats,
+        "cell_id_bad_count": cell_id_bad_count,
+        "cell_id_bad": cell_id_bad,
+        "vendor_prb": vendor_prb,
     }
 
 
@@ -253,6 +303,7 @@ def report(stats: dict) -> None:
     kpi = stats["kpi"]
     cells = stats["cells"]
     windows = stats["windows"]
+    cell_vendors = stats["cell_vendors"]
 
     print_header("FILE SUMMARY")
     for name in ("kpi_5min.csv", "cells.csv", "maintenance.csv"):
@@ -278,13 +329,32 @@ def report(stats: dict) -> None:
         print(f"  ... and {len(short) - 10} more")
     print(f"duplicate (cell_id, ts) pairs: {kpi['duplicate_pairs']}")
     print(f"extra rows from duplicates: {kpi['duplicate_rows_extra']}")
-    print(
-        "duplicate pairs that differ in dl_bytes_total: "
-        f"{kpi['duplicate_pairs_dl_differs']}"
-    )
+    print(f"duplicate pairs that differ in dl_bytes_total: {kpi['duplicate_pairs_dl_differs']}")
     print(f"rows arriving behind the running max ts: {kpi['late_rows']}")
     print(f"max lag behind the running max: {kpi['max_lag_minutes']:.0f} minutes")
     print(f"distinct avail_sec values below {DOWN_AVAIL_SEC}: {kpi['avail_below'] or 'none'}")
+
+    print_header("ARRIVAL ORDER (ingest_seq)")
+    print(f"first ingest_seq in file: {kpi['seq_first']}")
+    print(f"last ingest_seq in file: {kpi['seq_last']}")
+    print(f"steps where ingest_seq goes down: {kpi['seq_backwards']}")
+    print(f"steps where ingest_seq repeats: {kpi['seq_repeats']}")
+
+    print_header("PRB_UTIL RANGE PER VENDOR")
+    print(f"{'vendor':<20}{'cells':<8}{'readings':<10}{'min':<10}{'max':<10}{'share<=1':<10}")
+    for vendor in sorted({cell["vendor"] for cell in cells}):
+        count = sum(1 for cell in cells if cell["vendor"] == vendor)
+        entry = kpi["vendor_prb"].get(vendor, {"n": 0, "min": None, "max": None, "at_most_1": 0})
+        share = (entry["at_most_1"] / entry["n"] * 100) if entry["n"] else 0.0
+        print(
+            f"{vendor:<20}{count:<8}{entry['n']:<10}{fmt(entry['min']):<10}"
+            f"{fmt(entry['max']):<10}{share:.1f}%"
+        )
+
+    print_header("CELL ID FORMAT (site id + dash + sector number)")
+    print(f"cell_ids that do not match '<site>-<digits>': {kpi['cell_id_bad_count']}")
+    if kpi["cell_id_bad"]:
+        print(f"  examples: {', '.join(kpi['cell_id_bad'])}")
 
     print_header("DECOMMISSIONED CELLS: LAST READING VS decommissioned_at")
     print(f"{'cell_id':<14}{'status':<18}{'last_reading_utc':<26}{'decommissioned_at':<26}{'readings_after'}")
@@ -316,8 +386,7 @@ def report(stats: dict) -> None:
         naive_start = min(row["_start"] for row in windows if row["_start"] is not None)
         print(
             "if that IST start were read as UTC by mistake, the window would start "
-            f"{naive_start.isoformat()}Z instead of {min(starts).isoformat()} "
-            "(a 5 h 30 min shift)"
+            f"{naive_start.isoformat()}Z instead of {min(starts).isoformat()} (a 5 h 30 min shift)"
         )
 
 
@@ -325,27 +394,17 @@ def report(stats: dict) -> None:
 # data dictionary comparison
 # --------------------------------------------------------------------------- #
 
-TOPICS: list[tuple[tuple[str, ...], str, callable]] = [
-    (("ingest_seq", "duplicate", "dup"), "duplicate (cell_id, ts) pairs", lambda s: s["dup_line"]),
-    (("late", "behind", "ingest order", "arriv"), "arrival order", lambda s: s["late_line"]),
-    (("576", "interval", "5-minute", "5 minute", "grid"), "interval grid", lambda s: s["grid_line"]),
-    (("480", "cell"), "cell count", lambda s: s["cells_line"]),
-    (("prb_util", "prb"), "prb_util", lambda s: s["prb_line"]),
-    (("avail_sec", "down", "availability"), "avail_sec", lambda s: s["avail_line"]),
-    (("ist", "maintenance", "+5:30", "window", "convert"), "maintenance windows", lambda s: s["window_line"]),
-    (("decommission", "status"), "decommissioned cells", lambda s: s["decommission_line"]),
-    (("dl_bytes", "bytes", "counter"), "dl_bytes_total", lambda s: s["dl_line"]),
-    (("utc", "iso", "timestamp", " ts"), "timestamp range", lambda s: s["ts_line"]),
-    (("row", "record", "278"), "row count", lambda s: s["rows_line"]),
-]
 
-
-def comparison_lines(kpi: dict, cells: list[dict], windows: list[dict], kpi_stats: list[ColumnStats]) -> dict:
-    short = sum(1 for n in kpi["per_cell_readings"].values() if n < EXPECTED_INTERVALS)
-    decommissioned = [r for r in cells if (r.get("decommissioned_at") or "").strip()]
-
+def observation_lines(kpi: dict, cells: list[dict], windows: list[dict], columns: list[ColumnStats]) -> dict:
     def column(name: str) -> ColumnStats:
-        return next(item for item in kpi_stats if item.name == name)
+        return next(item for item in columns if item.name == name)
+
+    short = sum(1 for n in kpi["per_cell_readings"].values() if n < EXPECTED_INTERVALS)
+    decommissioned = [row for row in cells if (row.get("decommissioned_at") or "").strip()]
+    vendors = ", ".join(
+        f"{vendor} max={fmt(kpi['vendor_prb'].get(vendor, {}).get('max'))}"
+        for vendor in sorted({cell["vendor"] for cell in cells})
+    )
     return {
         "rows_line": f"kpi rows={kpi['rows']}, cells rows={len(cells)}, maintenance rows={len(windows)}",
         "grid_line": (
@@ -353,28 +412,135 @@ def comparison_lines(kpi: dict, cells: list[dict], windows: list[dict], kpi_stat
             f"{min(kpi['per_cell_readings'].values())}/{max(kpi['per_cell_readings'].values())}, "
             f"cells under {EXPECTED_INTERVALS}={short}"
         ),
-        "cells_line": f"distinct cells in kpi={kpi['cells']}, cells in cells.csv={len(cells)}",
         "ts_line": f"ts range={kpi['ts_min'].isoformat()} .. {kpi['ts_max'].isoformat()}",
+        "cells_line": f"distinct cells in kpi={kpi['cells']}, cells in cells.csv={len(cells)}",
+        "cellid_line": (
+            f"cell_ids not matching '<site>-<digits>'={kpi['cell_id_bad_count']}"
+            + (f", examples={kpi['cell_id_bad'][:3]}" if kpi["cell_id_bad"] else "")
+        ),
+        "seq_line": (
+            f"first seq={kpi['seq_first']}, last seq={kpi['seq_last']}, "
+            f"downward steps={kpi['seq_backwards']}, repeated steps={kpi['seq_repeats']}, "
+            f"rows behind running max ts={kpi['late_rows']}, max lag={kpi['max_lag_minutes']:.0f} min"
+        ),
         "dup_line": (
             f"duplicate (cell_id, ts) pairs={kpi['duplicate_pairs']}, "
             f"differ in dl_bytes_total={kpi['duplicate_pairs_dl_differs']}, "
             f"extra rows={kpi['duplicate_rows_extra']}"
         ),
-        "late_line": (
-            f"rows behind running max ts={kpi['late_rows']}, "
-            f"max lag={kpi['max_lag_minutes']:.0f} min"
+        "prb_line": (
+            f"prb_util nulls={column('prb_util').nulls}, "
+            f"min/max={fmt(column('prb_util').number_min)}/{fmt(column('prb_util').number_max)}"
         ),
-        "prb_line": f"prb_util nulls={column('prb_util').nulls}, min/max={fmt(column('prb_util').number_min)}/{fmt(column('prb_util').number_max)}",
+        "vendor_line": f"prb_util max per vendor: {vendors}",
         "avail_line": f"distinct avail_sec below {DOWN_AVAIL_SEC}={kpi['avail_below'] or 'none'}",
-        "window_line": (
-            f"windows={len(windows)}, sites={len({w['site_id'] for w in windows})}"
+        "rrc_line": f"rrc_conn min/max={fmt(column('rrc_conn').number_min)}/{fmt(column('rrc_conn').number_max)}",
+        "calls_line": (
+            f"drop_calls min/max={fmt(column('drop_calls').number_min)}/{fmt(column('drop_calls').number_max)}, "
+            f"call_attempts min/max={fmt(column('call_attempts').number_min)}/{fmt(column('call_attempts').number_max)}"
         ),
-        "decommission_line": f"cells with decommissioned_at={len(decommissioned)}",
         "dl_line": (
             "dl_bytes_total min/max="
             f"{fmt(column('dl_bytes_total').number_min)}/{fmt(column('dl_bytes_total').number_max)}"
         ),
+        "window_line": (
+            f"windows={len(windows)}, sites={len({row['site_id'] for row in windows})}, "
+            f"start (IST as written) {min(row['start_ist'] for row in windows)} .. "
+            f"{max(row['start_ist'] for row in windows)}, "
+            f"start in UTC {min(row['_start_utc'] for row in windows).isoformat()} .. "
+            f"{max(row['_start_utc'] for row in windows).isoformat()}"
+        ),
+        "decommission_line": (
+            f"cells with decommissioned_at={len(decommissioned)}, "
+            "cells with a reading after decommissioned_at="
+            f"{sum(1 for row in decommissioned if (kpi['per_cell_last_ts'].get(row['cell_id']) or datetime.min.replace(tzinfo=parse_ts(row['decommissioned_at']).tzinfo)) > parse_ts(row['decommissioned_at']))}"
+        ),
+        "handover_line": "not a data value: middleware must add this field to every JSON document",
     }
+
+
+TOPICS: list[tuple[tuple[str, ...], str, str]] = [
+    (
+        ("ingest_seq", "arrival order", "increases down"),
+        "arrival order",
+        "seq_line",
+    ),
+    (
+        ("start of the 5-minute", "5-minute interval", " ts ", "ts|"),
+        "timestamp range",
+        "ts_line",
+    ),
+    (
+        ("site id", "sector", "dash"),
+        "cell_id format",
+        "cellid_line",
+    ),
+    (
+        ("running downlink", "running", "counter", "dl_bytes_total"),
+        "dl_bytes_total",
+        "dl_line",
+    ),
+    (
+        ("prb_util", "prb"),
+        "prb_util",
+        "prb_line",
+    ),
+    (
+        ("alpha", "bravo", "charlie", "percentage", "ratio"),
+        "prb_util units per vendor",
+        "vendor_line",
+    ),
+    (
+        ("rrc_conn", "connected users"),
+        "rrc_conn",
+        "rrc_line",
+    ),
+    (
+        ("drop_calls", "call_attempts", "dropped", "attempted"),
+        "call counters",
+        "calls_line",
+    ),
+    (
+        ("avail_sec", "seconds available", "available"),
+        "avail_sec",
+        "avail_line",
+    ),
+    (
+        ("all cells", "exist"),
+        "cell count",
+        "cells_line",
+    ),
+    (
+        ("decommission", "stops sending"),
+        "decommissioned cells",
+        "decommission_line",
+    ),
+    (
+        ("maintenance", "ticket", "approved", "start_ist", "india time", "window"),
+        "maintenance windows",
+        "window_line",
+    ),
+    (
+        ("576", "grid", "intervals"),
+        "interval grid",
+        "grid_line",
+    ),
+    (
+        ("duplicate", "dedupe", "unique"),
+        "duplicate (cell_id, ts) pairs",
+        "dup_line",
+    ),
+    (
+        ("row", "file", "record"),
+        "row count",
+        "rows_line",
+    ),
+    (
+        ("handover_ref",),
+        "handover_ref",
+        "handover_line",
+    ),
+]
 
 
 def _statements(path: Path, section: str | None = None) -> list[str]:
@@ -397,18 +563,23 @@ def _statements(path: Path, section: str | None = None) -> list[str]:
         text = line.strip()
         if not text or text.startswith("#"):
             continue
+        if set(text) <= set("-| "):
+            continue
         if text.startswith(("-", "*")):
             text = text[1:].strip()
         statements.append(text)
     return statements
 
 
-def load_dictionary(data_dir: Path) -> tuple[Path | None, list[str], str]:
+def load_dictionary(data_dir: Path, dictionary: Path | None) -> tuple[Path | None, list[str], str]:
     """Return the data-dictionary file, its statements and a note for the user."""
+    if dictionary is not None:
+        if not dictionary.is_file():
+            return None, [], f"dictionary file not found: {dictionary}"
+        return dictionary, _statements(dictionary), ""
+
     candidates = sorted(
-        path
-        for path in data_dir.iterdir()
-        if path.is_file() and path.suffix.lower() != ".csv"
+        path for path in data_dir.iterdir() if path.is_file() and path.suffix.lower() != ".csv"
     )
     if candidates:
         path = candidates[0]
@@ -424,7 +595,9 @@ def load_dictionary(data_dir: Path) -> tuple[Path | None, list[str], str]:
     return None, [], note
 
 
-def print_comparison(dictionary_path: Path | None, statements: list[str], lines: dict, note: str) -> None:
+def print_comparison(
+    dictionary_path: Path | None, statements: list[str], lines: dict, note: str
+) -> None:
     print_header("DATA DICTIONARY VS OBSERVED")
     if note:
         print(f"note: {note}")
@@ -440,9 +613,9 @@ def print_comparison(dictionary_path: Path | None, statements: list[str], lines:
         text = statement.lower()
         print(f"[{index}] {statement}")
         facts: list[str] = []
-        for keywords, label, getter in TOPICS:
+        for keywords, label, key in TOPICS:
             if any(keyword in text for keyword in keywords):
-                facts.append(f"{label}: {getter(lines)}")
+                facts.append(f"{label}: {lines[key]}")
                 matched.add(label)
         if facts:
             for fact in facts:
@@ -454,17 +627,23 @@ def print_comparison(dictionary_path: Path | None, statements: list[str], lines:
         print()
         print("metrics not matched by any statement:")
         for label in missing:
-            getter = next(g for _, name, g in TOPICS if name == label)
-            print(f"  {label}: {getter(lines)}")
+            key = next(key for _, name, key in TOPICS if name == label)
+            print(f"  {label}: {lines[key]}")
 
 
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
 
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect the raw NOC data.")
     parser.add_argument("--data-dir", default="data/raw", help="folder with the raw files")
+    parser.add_argument(
+        "--dictionary",
+        default=None,
+        help="data dictionary file; default: first non-CSV file in --data-dir",
+    )
     args = parser.parse_args(argv)
     data_dir = Path(args.data_dir)
     if not data_dir.is_dir():
@@ -484,13 +663,24 @@ def main(argv: list[str] | None = None) -> int:
         columns, rows, column_stats = scan_csv(data_dir / name)
         files[name] = {"columns": columns, "rows": rows, "stats": column_stats}
 
-    kpi = scan_kpi(kpi_path)
     cells = read_cells(cells_path)
+    cell_vendors = {row["cell_id"]: row.get("vendor", "") for row in cells}
+    kpi = scan_kpi(kpi_path, cell_vendors)
     windows = read_windows(windows_path)
 
-    report({"files": files, "kpi": kpi, "cells": cells, "windows": windows})
-    lines = comparison_lines(kpi, cells, windows, files["kpi_5min.csv"]["stats"])
-    dictionary_path, statements, note = load_dictionary(data_dir)
+    report(
+        {
+            "files": files,
+            "kpi": kpi,
+            "cells": cells,
+            "windows": windows,
+            "cell_vendors": cell_vendors,
+        }
+    )
+    lines = observation_lines(kpi, cells, windows, files["kpi_5min.csv"]["stats"])
+    dictionary_path, statements, note = load_dictionary(
+        data_dir, Path(args.dictionary) if args.dictionary else None
+    )
     print_comparison(dictionary_path, statements, lines, note)
     return 0
 
