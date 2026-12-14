@@ -1,0 +1,14 @@
+# NOC pipeline configuration (see docs/CONTRACT.md).
+interval_minutes: 5
+min_consecutive_down: 2
+workers: 4
+handover_ref: NOC-5346
+bytes_per_gb: 1000000000
+
+# Placeholder thresholds for the sleeping-cell detector.
+# Tune these after the A6/A7 evaluation.
+sleeping_cells:
+  prb_util_mean_max: 2.0          # percent
+  dl_bytes_per_hour_max: 10000000 # 10 MB per hour
+  min_intervals: 72               # 6 hours of 5-minute intervals
+  max_drop_calls: 0
