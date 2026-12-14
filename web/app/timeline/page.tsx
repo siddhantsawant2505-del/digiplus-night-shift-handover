@@ -4,10 +4,11 @@ import Link from "next/link";
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Badge } from "@/components/Badge";
+import { NetworkTrendChart, type TrendPoint } from "@/components/Charts";
 import { DataState } from "@/components/DataState";
 import { Heatmap } from "@/components/Heatmap";
 import { apiFetch } from "@/lib/api";
-import { formatDuration, formatIntervalIndex } from "@/lib/time";
+import { formatDuration, formatIntervalIndex, TOTAL_INTERVALS } from "@/lib/time";
 import { useTimezone } from "@/lib/tz";
 import type {
   CellRecord,
@@ -153,6 +154,47 @@ function TimelineView() {
     return { tl, counts, downRuns, cellIncidents, siblings, isDecommissioned };
   }, [selectedCell, timelineMap, incidents, cells]);
 
+  const { trendPoints, trendInsight, vendorStats } = useMemo(() => {
+    const downCounts = new Array<number>(TOTAL_INTERVALS).fill(0);
+    const missingCounts = new Array<number>(TOTAL_INTERVALS).fill(0);
+    const vendors = new Map<string, number>();
+
+    for (const c of filteredCells) {
+      vendors.set(c.vendor, (vendors.get(c.vendor) ?? 0) + 1);
+      const tl = timelineMap[c.cell_id] ?? "";
+      for (let i = 0; i < Math.min(tl.length, TOTAL_INTERVALS); i++) {
+        if (tl[i] === "D") downCounts[i] += 1;
+        else if (tl[i] === "M") missingCounts[i] += 1;
+      }
+    }
+
+    let peakDown = 0;
+    let peakDownIdx = 0;
+    const pts: TrendPoint[] = Array.from({ length: TOTAL_INTERVALS }, (_, idx) => {
+      if (downCounts[idx] > peakDown) {
+        peakDown = downCounts[idx];
+        peakDownIdx = idx;
+      }
+      return {
+        index: idx,
+        label: formatIntervalIndex(idx, tz),
+        down: downCounts[idx],
+        missing: missingCounts[idx],
+      };
+    });
+
+    const insight =
+      peakDown > 0
+        ? `Peak concurrent outage: ${peakDown} cell(s) down at ${formatIntervalIndex(peakDownIdx, tz)}`
+        : "Zero down intervals in the active cell selection";
+
+    return {
+      trendPoints: pts,
+      trendInsight: insight,
+      vendorStats: [...vendors.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+    };
+  }, [filteredCells, timelineMap, tz]);
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -276,6 +318,26 @@ function TimelineView() {
         emptyDescription="Try clearing the site search, vendor filter, or status filter."
         onRetry={() => void load()}
       >
+        {/* Network-wide 576-interval trend & vendor distribution */}
+        <div className="space-y-3">
+          <NetworkTrendChart
+            title={`Concurrent down & missing cells across ${filteredCells.length} filtered cell(s) (${tz})`}
+            insight={trendInsight}
+            points={trendPoints}
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-noc-border bg-noc-surface px-4 py-2 text-xs">
+            <span className="font-medium text-noc-muted">Vendor distribution in view:</span>
+            <div className="flex flex-wrap items-center gap-2 font-mono">
+              {vendorStats.map(([vendor, count]) => (
+                <Badge key={vendor} tone="blue">
+                  {vendor}: {count}
+                </Badge>
+              ))}
+            </div>
+          </div>
+        </div>
+
         <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
           <Heatmap
             cells={filteredCells}

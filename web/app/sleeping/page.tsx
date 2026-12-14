@@ -2,6 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "@/components/Badge";
+import { HorizontalRankedChart, type RankedBarItem } from "@/components/Charts";
 import { DataState } from "@/components/DataState";
 import { Table } from "@/components/Table";
 import { apiFetch } from "@/lib/api";
@@ -53,6 +54,44 @@ export default function SleepingPage() {
     return max;
   }, [cells]);
 
+  const { day1TrafficBars, day1RrcBars } = useMemo(() => {
+    const trafficItems: RankedBarItem[] = cells
+      .map((c) => {
+        const d1 =
+          c.day1_traffic_gb ??
+          (c.day1_traffic_bytes !== undefined ? c.day1_traffic_bytes / 1e9 : 0);
+        const d2 =
+          c.day2_traffic_gb ??
+          (c.day2_traffic_bytes !== undefined ? c.day2_traffic_bytes / 1e9 : 0);
+        return {
+          id: c.cell_id,
+          label: c.cell_id,
+          value: d1,
+          displayValue: `${d1.toFixed(2)} -> ${d2.toFixed(2)} GB`,
+          color: "#1E40AF",
+          meta: `${c.evidence.intervals ?? 0} slots`,
+        };
+      })
+      .sort((a, b) => b.value - a.value);
+
+    const rrcItems: RankedBarItem[] = cells
+      .map((c) => {
+        const d1Rrc = c.evidence.day1_rrc_mean ?? 0;
+        const d2Rrc = c.evidence.day2_rrc_mean ?? 0;
+        return {
+          id: c.cell_id,
+          label: c.cell_id,
+          value: d1Rrc,
+          displayValue: `${d1Rrc.toFixed(1)} -> ${d2Rrc.toFixed(1)}`,
+          color: "#B45309",
+          meta: `${(c.evidence.prb_util_mean ?? 0).toFixed(2)}% PRB`,
+        };
+      })
+      .sort((a, b) => b.value - a.value);
+
+    return { day1TrafficBars: trafficItems, day1RrcBars: rrcItems };
+  }, [cells]);
+
   function toggle(cid: string) {
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -79,6 +118,21 @@ export default function SleepingPage() {
         emptyDescription="Ensure the sleeping-cell detector has written data/output/sleeping_cells.json."
         onRetry={() => void load()}
       >
+        {cells.length > 0 && (
+          <div className="grid gap-4 lg:grid-cols-2">
+            <HorizontalRankedChart
+              title="Same time-of-day window: Day 1 baseline GB -> Day 2 silent GB"
+              insight={`${cells.length} sleeping cells dropped from ${Math.min(...day1TrafficBars.map((b) => b.value)).toFixed(1)}–${Math.max(...day1TrafficBars.map((b) => b.value)).toFixed(1)} GB to 0.00 GB`}
+              items={day1TrafficBars}
+            />
+            <HorizontalRankedChart
+              title="Mean RRC connected users in same window: Day 1 -> Day 2"
+              insight="Active RRC sessions collapsed to 0.0 while avail_sec remained >= 98.9%"
+              items={day1RrcBars}
+            />
+          </div>
+        )}
+
         <Table
           caption="Detected sleeping cells"
           columns={[

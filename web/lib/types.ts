@@ -146,3 +146,31 @@ export interface BenchmarkResponse extends HandoverPayload {
   benchmark: BenchmarkRecord[];
   count: number;
 }
+
+export interface TrafficResponse extends HandoverPayload {
+  traffic_per_cell: Record<string, number>;
+  total_bytes: number;
+  total_gb: number;
+  count: number;
+}
+
+export interface SummaryResponse extends HandoverPayload {
+  clean_summary: {
+    rows_read?: number;
+    clean_readings?: number;
+    duplicates_removed?: number;
+    late_rows?: number;
+    dedupe_seconds?: number;
+    total_seconds?: number;
+    missing_prb_readings?: number;
+  };
+  prb_summary: {
+    sum?: number;
+    count?: number;
+    mean?: number;
+  };
+  total_traffic_bytes: number;
+  total_traffic_gb: number;
+  incidents_count: number;
+  sleeping_cells_count: number;
+}

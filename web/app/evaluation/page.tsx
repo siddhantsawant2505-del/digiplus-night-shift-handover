@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "@/components/Badge";
+import { HorizontalRankedChart, type RankedBarItem } from "@/components/Charts";
 import { DataState } from "@/components/DataState";
 import { Table } from "@/components/Table";
 import { apiFetch } from "@/lib/api";
@@ -9,6 +10,7 @@ import type {
   BenchmarkRecord,
   BenchmarkResponse,
   EvaluationResponse,
+  TrafficResponse,
 } from "@/lib/types";
 
 interface EvalCardMeta {
@@ -58,6 +60,7 @@ const EVAL_CARDS: EvalCardMeta[] = [
 export default function EvaluationPage() {
   const [evaluation, setEvaluation] = useState<EvaluationResponse | null>(null);
   const [benchmark, setBenchmark] = useState<BenchmarkRecord[]>([]);
+  const [traffic, setTraffic] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -65,12 +68,14 @@ export default function EvaluationPage() {
     setLoading(true);
     setError(null);
     try {
-      const [evalRes, benchRes] = await Promise.all([
+      const [evalRes, benchRes, trafficRes] = await Promise.all([
         apiFetch<EvaluationResponse>("/api/evaluation"),
         apiFetch<BenchmarkResponse>("/api/benchmark"),
+        apiFetch<TrafficResponse>("/api/traffic?limit=500"),
       ]);
       setEvaluation(evalRes);
       setBenchmark(benchRes.benchmark);
+      setTraffic(trafficRes.traffic_per_cell);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load evaluation data");
     } finally {
@@ -81,6 +86,30 @@ export default function EvaluationPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const { topTrafficBars, benchmarkBars } = useMemo(() => {
+    const topCells: RankedBarItem[] = Object.entries(traffic)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([cid, bytes]) => ({
+        id: cid,
+        label: cid,
+        value: bytes / 1e9,
+        displayValue: `${(bytes / 1e9).toFixed(2)} GB`,
+        color: "#1E40AF",
+      }));
+
+    const benchItems: RankedBarItem[] = benchmark.map((rec) => ({
+      id: String(rec.workers),
+      label: `${rec.workers} worker${rec.workers === 1 ? "" : "s"}`,
+      value: rec.rows_per_sec,
+      displayValue: `${rec.rows_per_sec.toLocaleString(undefined, { maximumFractionDigits: 0 })} rows/s`,
+      color: rec.workers === 1 ? "#4B5565" : "#15803D",
+      meta: `${rec.seconds.toFixed(2)}s`,
+    }));
+
+    return { topTrafficBars: topCells, benchmarkBars: benchItems };
+  }, [traffic, benchmark]);
 
   const sleepingChips =
     evaluation?.A5 && evaluation.A5.trim().length > 0
@@ -231,6 +260,24 @@ export default function EvaluationPage() {
             </section>
           </>
         )}
+
+        {/* Graphs: Top Traffic Cells & Worker Throughput */}
+        <div className="grid gap-4 lg:grid-cols-2">
+          <HorizontalRankedChart
+            title="Highest-volume cells across the 48h handover window (/api/traffic)"
+            insight={
+              topTrafficBars[0]
+                ? `Top cell ${topTrafficBars[0].label} carried ${topTrafficBars[0].displayValue}`
+                : "Top Cells by Traffic (GB)"
+            }
+            items={topTrafficBars}
+          />
+          <HorizontalRankedChart
+            title="Measured pipeline throughput for 278,313 raw rows (/api/benchmark)"
+            insight="Streaming worker throughput comparison (1 vs 4 workers)"
+            items={benchmarkBars}
+          />
+        </div>
 
         {/* Benchmark Panel */}
         <section className="space-y-2">
