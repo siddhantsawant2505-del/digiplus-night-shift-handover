@@ -98,8 +98,39 @@ def _checked_reader(path: Path, expected: tuple[str, ...]):
             yield reader.line_num, row
 
 
-def iter_readings(path: str | Path) -> Iterator[Reading]:
-    """Stream kpi_5min.csv row by row and yield Reading objects."""
+RATIO_VENDORS = frozenset({"CHARLIE"})
+
+
+def normalise_prb_util(value: float | None, vendor: str | None = None) -> float | None:
+    """Return prb_util as a percentage, or None when the value is empty.
+
+    CHARLIE sends a 0-1 ratio, so it is scaled by 100. ALPHA and BRAVO send a
+    percentage and are returned as they are. This was found by inspecting the
+    data; the data dictionary states the opposite for BRAVO and CHARLIE.
+    """
+    if value is None:
+        return None
+    if vendor is not None and str(vendor).strip().upper() in RATIO_VENDORS:
+        return round(value * 100.0, 6)
+    return value
+
+
+def _vendor_of(vendor_by_cell, cell_id: str) -> str | None:
+    """Accept cell_id -> vendor string, or cell_id -> Cell."""
+    entry = vendor_by_cell.get(cell_id)
+    if entry is None:
+        return None
+    vendor = getattr(entry, "vendor", entry)
+    return vendor if vendor is None else str(vendor)
+
+
+def iter_readings(path: str | Path, vendor_by_cell) -> Iterator[Reading]:
+    """Stream kpi_5min.csv row by row and yield Reading objects.
+
+    ``vendor_by_cell`` maps cell_id to the vendor (a string, or a Cell). It is
+    needed to normalise prb_util, because vendors send different units. A row
+    with a prb_util value and no known vendor raises ValueError.
+    """
     source = Path(path)
     for line, row in _checked_reader(source, READING_COLUMNS):
         if None in row:
@@ -107,12 +138,22 @@ def iter_readings(path: str | Path) -> Iterator[Reading]:
         cell_id = (row["cell_id"] or "").strip()
         if not cell_id:
             raise _error(source, line, "empty cell_id")
+        prb_util = _parse_float_or_none(row["prb_util"], source, line, "prb_util")
+        if prb_util is not None:
+            vendor = _vendor_of(vendor_by_cell, cell_id)
+            if vendor is None:
+                raise _error(
+                    source,
+                    line,
+                    f"no vendor for cell {cell_id!r}; cannot normalise prb_util",
+                )
+            prb_util = normalise_prb_util(prb_util, vendor)
         yield Reading(
             ingest_seq=_parse_int(row["ingest_seq"], source, line, "ingest_seq"),
             ts=parse_utc(row["ts"], source, line, "ts"),
             cell_id=cell_id,
             dl_bytes_total=_parse_int(row["dl_bytes_total"], source, line, "dl_bytes_total"),
-            prb_util=_parse_float_or_none(row["prb_util"], source, line, "prb_util"),
+            prb_util=prb_util,
             rrc_conn=_parse_int(row["rrc_conn"], source, line, "rrc_conn"),
             drop_calls=_parse_int(row["drop_calls"], source, line, "drop_calls"),
             call_attempts=_parse_int(row["call_attempts"], source, line, "call_attempts"),
